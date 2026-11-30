@@ -59,12 +59,13 @@ READ_LOCK_STATUS   = TRUE
     SECTION UI = "DeviceTreeBlob"
   }
 
-  # UniXNU Core Modules
+  # UniXNU Core Modules & SM8850P UFS Persistent Log Dumper
   INF UniXNUPkg/Application/UniXNU/UniXNU.inf
   INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
   INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
   INF UniXNUPkg/Driver/AdvancedLogDxe/AdvancedLogDxe.inf
   INF DarwinBootPkg/Driver/DarwinBoot.inf
+  INF Platforms/OnePlus/opd2513Pkg/Drivers/Opd2513UfsLogDxe/Opd2513UfsLogDxe.inf
 
   !include QcomPkg/Extra.fdf.inc
 

@@ -1,0 +1,46 @@
+## @file
+#  SM8850P (OPD2513) UFS 4.1 Persistent Log Dumper & Timed Auto-Return DXE Driver.
+#
+#  Verifies UFSHCI @ 0x01D84000, apps-SMMU SID 0x60, LUN 0 capacity (4096 B),
+#  GPT header and Partition 11 (rawdump: LBA 49736..115271), then writes the
+#  in-memory AdvancedLogger log into bounded LBA 49736..51783 (first 8 MiB)
+#  using format OPD2513LOG01, syncs cache, verifies read-back, and triggers
+#  timed PSCI reset back to stock Android (_b) when running empty-ramdisk tests.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = Opd2513UfsLogDxe
+  FILE_GUID      = 4F504432-2513-4885-A001-5546534C4F47
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = Opd2513UfsLogEntry
+
+[Sources]
+  Opd2513UfsLogDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  AdvLoggerPkg/AdvLoggerPkg.dec
+
+[LibraryClasses]
+  AdvancedLoggerAccessLib
+  ArmLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  IoLib
+  MemoryAllocationLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gAdvancedLoggerProtocolGuid
+
+[Depex]
+  gAdvancedLoggerProtocolGuid

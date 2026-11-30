@@ -38,4 +38,5 @@ APRIORI DXE {
   INF UniXNUPkg/Driver/AdvancedLogDxe/AdvancedLogDxe.inf
   INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
   INF DarwinBootPkg/Driver/DarwinBoot.inf
+  INF Platforms/OnePlus/opd2513Pkg/Drivers/Opd2513UfsLogDxe/Opd2513UfsLogDxe.inf
 }

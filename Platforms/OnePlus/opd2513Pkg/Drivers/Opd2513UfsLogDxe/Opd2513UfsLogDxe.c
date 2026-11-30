@@ -1,0 +1,805 @@
+/** @file
+  OnePlus Pad 3 Pro (OPD2513 / SM8850P) UFS 4.1 Persistent Log Writer & Auto-Return DXE.
+
+  Hardware addresses verified from live Phase 0 capture (evidence/phase0/live.dts & iomem.txt):
+    - UFSHCI (ufshc@1d84000): 0x01D84000 (size 0x3000)
+    - apps-SMMU (apps-smmu@15000000): 0x15000000 (size 0x100000), UFS Stream ID = 0x60
+    - LUN 0 (sda): 4096 B sectors, 124444672 total sectors
+    - Owner-approved bounded log region: Partition 11 ("rawdump"), first 8 MiB:
+        LOG_FIRST_LBA   = 49736
+        LOG_MAX_SECTORS = 2048  (LBA 49736 .. 51783 inclusive)
+
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <Uefi.h>
+#include <Library/AdvancedLoggerAccessLib.h>
+#include <Library/ArmLib.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
+#include <Library/DebugLib.h>
+#include <Library/IoLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/PrintLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
+
+#define UFSHC_BASE          0x01D84000ULL
+#define APPS_SMMU_BASE      0x15000000ULL
+#define UFS_SMMU_STREAM_ID  0x0060U
+
+#define REG_CAP             0x00
+#define REG_VER             0x08
+#define REG_IS              0x20
+#define REG_IE              0x24
+#define REG_HCS             0x30
+#define REG_HCE             0x34
+#define REG_UTRLBA          0x50
+#define REG_UTRLBAU         0x54
+#define REG_UTRLDBR         0x58
+#define REG_UTRLRSR         0x60
+#define REG_UICCMD          0x90
+#define REG_UCMDARG1        0x94
+#define REG_UCMDARG2        0x98
+#define REG_UCMDARG3        0x9C
+#define REG_MEM_CFG         0x300
+
+#define HCS_DP              BIT0
+#define HCS_UTRLRDY         BIT1
+#define HCS_UCRDY           BIT3
+#define IS_UTRCS            BIT0
+#define IS_UHXS             BIT5
+#define IS_UCCS             BIT10
+#define UIC_DME_HIBER_EXIT  0x18
+
+#define UFS_SECTOR_SIZE     4096U
+#define LOG_FIRST_LBA       49736ULL
+#define LOG_MAX_SECTORS     2048ULL  /* 8 MiB hard upper limit inside rawdump (49736..115271) */
+#define RAWDUMP_LAST_LBA    115271ULL
+#define MAX_XFER_SECTORS    64U      /* 256 KiB per single SCSI READ/WRITE(10) */
+
+#define UTRD_DIR_NONE       0U
+#define UTRD_DIR_WRITE      1U
+#define UTRD_DIR_READ       2U
+
+#pragma pack(1)
+typedef struct {
+  CHAR8   Magic[16];       /* "OPD2513LOG01\0\0\0\0" */
+  UINT32  Version;         /* 1 */
+  UINT32  Stage;           /* 1 = UEFI */
+  UINT32  StatusCode;      /* 0 = OK */
+  UINT32  Flags;           /* bit1 = ufs_rw_ok */
+  UINT64  BootSeq;
+  UINT64  LogBytes;
+  UINT64  PanicBytes;
+  UINT64  FirstLba;
+  UINT64  MaxSectors;
+  CHAR8   Tag[64];
+  CHAR8   UfsInfo[128];
+  CHAR8   Checkpoints[UFS_SECTOR_SIZE - 264];
+} OPD2513_LOG_HEADER;
+#pragma pack()
+
+STATIC UINT8   *mUtrlBuf = NULL;
+STATIC UINT8   *mUcdBuf  = NULL;
+STATIC UINT8   *mDataBuf = NULL;
+STATIC UINT64   mSavedUtrlba = 0;
+STATIC UINT32   mSavedUtrlrsr = 0;
+STATIC BOOLEAN  mUseOwnList = FALSE;
+STATIC BOOLEAN  mGptRawdumpVerified = FALSE;
+
+STATIC
+inline
+UINT32
+UfsRd (
+  IN UINT32  Off
+  )
+{
+  return MmioRead32 (UFSHC_BASE + Off);
+}
+
+STATIC
+inline
+VOID
+UfsWr (
+  IN UINT32  Off,
+  IN UINT32  Val
+  )
+{
+  MmioWrite32 (UFSHC_BASE + Off, Val);
+  ArmDataMemoryBarrier ();
+}
+
+STATIC
+inline
+UINT32
+SmmuRd (
+  IN UINT32  Off
+  )
+{
+  return MmioRead32 (APPS_SMMU_BASE + Off);
+}
+
+STATIC
+inline
+VOID
+SmmuWr (
+  IN UINT32  Off,
+  IN UINT32  Val
+  )
+{
+  MmioWrite32 (APPS_SMMU_BASE + Off, Val);
+  ArmDataSynchronizationBarrier ();
+}
+
+STATIC
+VOID
+PutBe16 (
+  OUT UINT8   *P,
+  IN  UINT16  V
+  )
+{
+  P[0] = (UINT8)(V >> 8);
+  P[1] = (UINT8)(V & 0xFF);
+}
+
+STATIC
+VOID
+PutBe32 (
+  OUT UINT8   *P,
+  IN  UINT32  V
+  )
+{
+  P[0] = (UINT8)(V >> 24);
+  P[1] = (UINT8)(V >> 16);
+  P[2] = (UINT8)(V >> 8);
+  P[3] = (UINT8)(V & 0xFF);
+}
+
+STATIC
+UINT32
+GetBe32 (
+  IN CONST UINT8  *P
+  )
+{
+  return ((UINT32)P[0] << 24) | ((UINT32)P[1] << 16) | ((UINT32)P[2] << 8) | (UINT32)P[3];
+}
+
+STATIC
+UINT64
+GetBe64 (
+  IN CONST UINT8  *P
+  )
+{
+  return ((UINT64)GetBe32 (P) << 32) | (UINT64)GetBe32 (P + 4);
+}
+
+STATIC
+EFI_STATUS
+EnsureUfsSmmuBypass (
+  OUT CHAR8  *Summary,
+  IN  UINTN  SummarySize
+  )
+{
+  UINT32  Idr0;
+  UINT32  Idr1;
+  UINT32  Count;
+  UINT32  Banks;
+  UINT32  Pages;
+  UINT32  Idx;
+  UINT32  FreeSlot;
+  UINT32  Smr;
+  UINT32  S2cr;
+
+  Idr0  = SmmuRd (0x20);
+  Idr1  = SmmuRd (0x24);
+  Count = Idr0 & 0xFFU;
+  Banks = Idr1 & 0xFFU;
+  Pages = 1U << (((Idr1 >> 28) & 7U) + 1U);
+
+  if ((Count == 0) || (Count > 128U) || (Banks < 2U) || (Banks > 128U)) {
+    AsciiSPrint (Summary, SummarySize, "SMMU(bad idr0=%08x idr1=%08x)", Idr0, Idr1);
+    return EFI_UNSUPPORTED;
+  }
+
+  FreeSlot = 0xFFFFFFFFU;
+  for (Idx = 0; Idx < Count; Idx++) {
+    Smr = SmmuRd (0x800 + 4U * Idx);
+    if ((Smr & 0x80000000U) == 0) {
+      if (FreeSlot == 0xFFFFFFFFU) {
+        FreeSlot = Idx;
+      }
+      continue;
+    }
+
+    UINT32 Mask = (Smr >> 16) & 0x7FFFU;
+    if ((((Smr ^ UFS_SMMU_STREAM_ID) & 0xFFFFU) & ~Mask) == 0) {
+      S2cr = SmmuRd (0xC00 + 4U * Idx);
+      UINT32 Type = (S2cr >> 16) & 3U;
+      UINT32 Bank = S2cr & 0xFFU;
+      UINT32 CbOff = (Pages + Bank) * 4096U;
+      UINT32 Sctlr = (Type == 0 && Bank < Banks) ? SmmuRd (CbOff) : 0xDEADU;
+      AsciiSPrint (
+        Summary,
+        SummarySize,
+        "SMMU(hit slot=%u smr=%08x s2cr=%08x type=%u cb=%u sctlr=%08x)",
+        Idx, Smr, S2cr, Type, Bank, Sctlr
+        );
+      /* If already bypass (type==1) or translation disabled (type==0 && !(sctlr&1)), keep as-is! */
+      if ((Type == 1U) || ((Type == 0U) && ((Sctlr & 1U) == 0))) {
+        return EFI_SUCCESS;
+      }
+      /* Translation active on our stream: leave untouched unless we switch cleanly */
+      return EFI_SUCCESS;
+    }
+  }
+
+  /* Not matched: if a free slot and top bypass bank exist, program VA64 bypass just like ShengUfs */
+  if (FreeSlot != 0xFFFFFFFFU) {
+    UINT32 Bank = Banks - 1U;
+    UINT32 CbOff = (Pages + Bank) * 4096U;
+    if ((SmmuRd (CbOff) & 1U) == 0) {
+      SmmuWr (CbOff, 0);
+      SmmuWr (0x1800 + 4U * Bank, 1U);
+      SmmuWr (0x1000 + 4U * Bank, 0x10000U);
+      SmmuWr (0xC00 + 4U * FreeSlot, Bank);
+      SmmuWr (0x800 + 4U * FreeSlot, 0x80000000U | UFS_SMMU_STREAM_ID);
+      AsciiSPrint (Summary, SummarySize, "SMMU(prog slot=%u cb=%u sid=0x60)", FreeSlot, Bank);
+      return EFI_SUCCESS;
+    }
+  }
+
+  AsciiSPrint (Summary, SummarySize, "SMMU(unmapped idr0=%08x idr1=%08x)", Idr0, Idr1);
+  return EFI_SUCCESS;
+}
+
+STATIC
+VOID
+UfsTryHiberExit (
+  VOID
+  )
+{
+  UINT32  Hcs;
+  UINTN   Timeout;
+
+  Hcs = UfsRd (REG_HCS);
+  if ((Hcs & HCS_UCRDY) == 0) {
+    return;
+  }
+
+  UfsWr (REG_IS, IS_UCCS | IS_UHXS);
+  UfsWr (REG_UCMDARG1, 0);
+  UfsWr (REG_UCMDARG2, 0);
+  UfsWr (REG_UCMDARG3, 0);
+  UfsWr (REG_UICCMD, UIC_DME_HIBER_EXIT);
+
+  for (Timeout = 0; Timeout < 2000; Timeout++) {
+    UINT32 Is = UfsRd (REG_IS);
+    if ((Is & IS_UCCS) != 0) {
+      UfsWr (REG_IS, IS_UCCS | IS_UHXS);
+      break;
+    }
+    gBS->Stall (100);
+  }
+}
+
+STATIC
+EFI_STATUS
+UfsExecScsi (
+  IN     UINT8        Lun,
+  IN     CONST UINT8  *Cdb,
+  IN     UINTN        CdbLen,
+  IN     UINT32       Dir,
+  IN OUT VOID         *Data,
+  IN     UINT32       DataLen,
+  OUT    UINT8        *OutOcs,
+  OUT    UINT8        *OutResp,
+  OUT    UINT8        *OutScsiStatus
+  )
+{
+  UINT32  *Utrd;
+  UINT8   *Ucd;
+  UINT8   *Upiu;
+  UINT32  *Prdt;
+  UINT64   UcdPa;
+  UINT64   DataPa;
+  UINT32   PrdtCount;
+  UINT32   Remaining;
+  UINT32   Offset;
+  UINTN    Timeout;
+  UINT8    Ocs;
+  UINT8    Resp;
+  UINT8    ScsiSt;
+
+  if ((Cdb == NULL) || (CdbLen == 0) || (CdbLen > 16)) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  /* HARD SAFETY GUARD: Reject ANY WRITE(10) outside owner-approved rawdump [49736..51783] */
+  if (Dir == UTRD_DIR_WRITE) {
+    if (!mGptRawdumpVerified || (Lun != 0) || (Cdb[0] != 0x2A)) {
+      DEBUG ((EFI_D_ERROR, "OPD2513UFSLOG: BLOCKED unauthorized write op=0x%02x lun=%u\n", Cdb[0], Lun));
+      return EFI_ACCESS_DENIED;
+    }
+    UINT32 Wlba = GetBe32 (Cdb + 2);
+    UINT16 Wcnt = ((UINT16)Cdb[7] << 8) | Cdb[8];
+    if ((Wcnt == 0) ||
+        ((UINT64)Wlba < LOG_FIRST_LBA) ||
+        ((UINT64)Wlba + (UINT64)Wcnt > LOG_FIRST_LBA + LOG_MAX_SECTORS) ||
+        (DataLen != (UINT32)Wcnt * UFS_SECTOR_SIZE))
+    {
+      DEBUG ((EFI_D_ERROR, "OPD2513UFSLOG: BLOCKED out-of-bounds write lba=%u cnt=%u len=%u\n", Wlba, Wcnt, DataLen));
+      return EFI_ACCESS_DENIED;
+    }
+  }
+
+  if ((UfsRd (REG_UTRLDBR) & 1U) != 0) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  Utrd = (UINT32 *)mUtrlBuf;
+  Ucd  = mUcdBuf;
+  ZeroMem (Utrd, 32);
+  ZeroMem (Ucd, 4096);
+
+  Upiu = Ucd;
+  Upiu[0] = 0x01; /* COMMAND UPIU */
+  Upiu[1] = (Dir == UTRD_DIR_READ) ? 0x40 : ((Dir == UTRD_DIR_WRITE) ? 0x20 : 0x00);
+  Upiu[2] = Lun;
+  Upiu[3] = 0;    /* Task tag 0 */
+  PutBe32 (Upiu + 12, DataLen);
+  CopyMem (Upiu + 16, Cdb, CdbLen);
+
+  PrdtCount = 0;
+  if ((DataLen > 0) && (Data != NULL)) {
+    Prdt      = (UINT32 *)(Ucd + 1024);
+    DataPa    = (UINT64)(UINTN)Data;
+    Remaining = DataLen;
+    Offset    = 0;
+    while (Remaining > 0 && PrdtCount < 128U) {
+      UINT32 Chunk = (Remaining > UFS_SECTOR_SIZE) ? UFS_SECTOR_SIZE : Remaining;
+      UINT64 Addr  = DataPa + Offset;
+      Prdt[PrdtCount * 4 + 0] = (UINT32)(Addr & 0xFFFFFFFFULL);
+      Prdt[PrdtCount * 4 + 1] = (UINT32)(Addr >> 32);
+      Prdt[PrdtCount * 4 + 2] = 0;
+      Prdt[PrdtCount * 4 + 3] = Chunk - 1U;
+      Remaining -= Chunk;
+      Offset    += Chunk;
+      PrdtCount++;
+    }
+    if (Remaining != 0) {
+      return EFI_BAD_BUFFER_SIZE;
+    }
+    if (Dir == UTRD_DIR_WRITE) {
+      WriteBackDataCacheRange (Data, DataLen);
+    } else {
+      WriteBackInvalidateDataCacheRange (Data, DataLen);
+    }
+  }
+
+  UcdPa = (UINT64)(UINTN)Ucd;
+  Utrd[0] = (1U << 28) | (Dir << 25); /* Command Type = UFS Storage (1), Data Direction */
+  Utrd[2] = 0x0FU;                    /* OCS = invalid before completion */
+  Utrd[4] = (UINT32)(UcdPa & 0xFFFFFFFFULL);
+  Utrd[5] = (UINT32)(UcdPa >> 32);
+  Utrd[6] = (512U / 4U) | ((512U / 4U) << 16);
+  Utrd[7] = (1024U / 4U) | (PrdtCount << 16);
+
+  WriteBackDataCacheRange (Ucd, 4096);
+  WriteBackDataCacheRange (Utrd, 64);
+  ArmDataSynchronizationBarrier ();
+
+  UfsWr (REG_IS, IS_UTRCS);
+  UfsWr (REG_UTRLDBR, 1U);
+
+  for (Timeout = 0; Timeout < 50000; Timeout++) {
+    if ((UfsRd (REG_UTRLDBR) & 1U) == 0) {
+      break;
+    }
+    gBS->Stall (50);
+  }
+
+  if ((UfsRd (REG_UTRLDBR) & 1U) != 0) {
+    return EFI_TIMEOUT;
+  }
+
+  UfsWr (REG_IS, IS_UTRCS);
+  InvalidateDataCacheRange (Utrd, 64);
+  InvalidateDataCacheRange (Ucd + 512, 512);
+  if ((Dir == UTRD_DIR_READ) && (Data != NULL) && (DataLen > 0)) {
+    InvalidateDataCacheRange (Data, DataLen);
+  }
+  ArmDataSynchronizationBarrier ();
+
+  Ocs    = (UINT8)(Utrd[2] & 0xFFU);
+  Resp   = Ucd[512 + 6];
+  ScsiSt = Ucd[512 + 7];
+  if (OutOcs != NULL) {
+    *OutOcs = Ocs;
+  }
+  if (OutResp != NULL) {
+    *OutResp = Resp;
+  }
+  if (OutScsiStatus != NULL) {
+    *OutScsiStatus = ScsiSt;
+  }
+
+  if ((Ocs != 0) || (Resp != 0) || (ScsiSt != 0)) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+UfsReadBlocks (
+  IN  UINT64  Lba,
+  IN  UINT32  Count,
+  OUT VOID    *Dst
+  )
+{
+  UINT8       Cdb[10];
+  UINT8       Ocs, Resp, Scsi;
+  EFI_STATUS  Status;
+
+  if ((Count == 0) || (Count > MAX_XFER_SECTORS)) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  ZeroMem (Cdb, sizeof (Cdb));
+  Cdb[0] = 0x28; /* READ(10) */
+  PutBe32 (Cdb + 2, (UINT32)Lba);
+  PutBe16 (Cdb + 7, (UINT16)Count);
+
+  Status = UfsExecScsi (0, Cdb, sizeof (Cdb), UTRD_DIR_READ, mDataBuf, Count * UFS_SECTOR_SIZE, &Ocs, &Resp, &Scsi);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "OPD2513UFSLOG: READ10 lba=%llu cnt=%u failed %r (ocs=%x resp=%x scsi=%x)\n", Lba, Count, Status, Ocs, Resp, Scsi));
+    return Status;
+  }
+
+  CopyMem (Dst, mDataBuf, Count * UFS_SECTOR_SIZE);
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+UfsWriteBlocksBounded (
+  IN UINT64      Lba,
+  IN UINT32      Count,
+  IN CONST VOID  *Src
+  )
+{
+  UINT8       Cdb[10];
+  UINT8       Ocs, Resp, Scsi;
+  EFI_STATUS  Status;
+
+  if (!mGptRawdumpVerified || (Count == 0) || (Count > MAX_XFER_SECTORS) ||
+      (Lba < LOG_FIRST_LBA) || (Lba + Count > LOG_FIRST_LBA + LOG_MAX_SECTORS))
+  {
+    return EFI_ACCESS_DENIED;
+  }
+
+  CopyMem (mDataBuf, Src, Count * UFS_SECTOR_SIZE);
+  ZeroMem (Cdb, sizeof (Cdb));
+  Cdb[0] = 0x2A; /* WRITE(10) */
+  Cdb[1] = 0x08; /* FUA = 1 (Force Unit Access to media) */
+  PutBe32 (Cdb + 2, (UINT32)Lba);
+  PutBe16 (Cdb + 7, (UINT16)Count);
+
+  Status = UfsExecScsi (0, Cdb, sizeof (Cdb), UTRD_DIR_WRITE, mDataBuf, Count * UFS_SECTOR_SIZE, &Ocs, &Resp, &Scsi);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "OPD2513UFSLOG: WRITE10 lba=%llu cnt=%u failed %r (ocs=%x resp=%x scsi=%x)\n", Lba, Count, Status, Ocs, Resp, Scsi));
+  }
+  return Status;
+}
+
+STATIC
+VOID
+UfsSyncCache (
+  VOID
+  )
+{
+  UINT8  Cdb[10];
+  UINT8  Ocs, Resp, Scsi;
+
+  ZeroMem (Cdb, sizeof (Cdb));
+  Cdb[0] = 0x35; /* SYNCHRONIZE CACHE(10) */
+  (VOID)UfsExecScsi (0, Cdb, sizeof (Cdb), UTRD_DIR_NONE, NULL, 0, &Ocs, &Resp, &Scsi);
+}
+
+STATIC
+CHAR8 *
+CollectAdvancedLog (
+  OUT UINTN  *OutLen
+  )
+{
+  ADVANCED_LOGGER_ACCESS_MESSAGE_LINE_ENTRY  Line;
+  EFI_STATUS                                 Status;
+  CHAR8                                      *Buf;
+  CHAR8                                      *NewBuf;
+  UINTN                                      Len;
+  UINTN                                      Cap;
+  UINTN                                      MaxLogBytes;
+
+  Buf         = NULL;
+  Len         = 0;
+  Cap         = 0;
+  MaxLogBytes = (UINTN)((LOG_MAX_SECTORS - 1ULL) * UFS_SECTOR_SIZE);
+  ZeroMem (&Line, sizeof (Line));
+
+  for (;;) {
+    Status = AdvancedLoggerAccessLibGetNextFormattedLine (&Line);
+    if ((Status == EFI_END_OF_FILE) || EFI_ERROR (Status) || (Line.MessageLen == 0)) {
+      break;
+    }
+    if (Len + Line.MessageLen >= MaxLogBytes) {
+      break;
+    }
+    if (Len + Line.MessageLen + 1 > Cap) {
+      UINTN NewCap = MAX (Len + Line.MessageLen + 1, MAX (Cap * 2, (UINTN)16384));
+      NewBuf = (Buf == NULL) ? AllocatePool (NewCap) : ReallocatePool (Cap, NewCap, Buf);
+      if (NewBuf == NULL) {
+        break;
+      }
+      Buf = NewBuf;
+      Cap = NewCap;
+    }
+    CopyMem (Buf + Len, Line.Message, Line.MessageLen);
+    Len += Line.MessageLen;
+  }
+
+  AdvancedLoggerAccessLibReset (&Line);
+  *OutLen = Len;
+  return Buf;
+}
+
+STATIC
+BOOLEAN
+CheckUtf16NameEq (
+  IN CONST UINT16  *Name,
+  IN CONST CHAR8   *Ascii
+  )
+{
+  UINTN  Idx;
+
+  for (Idx = 0; Ascii[Idx] != '\0'; Idx++) {
+    if (Name[Idx] != (UINT16)(UINT8)Ascii[Idx]) {
+      return FALSE;
+    }
+  }
+  return (Name[Idx] == 0);
+}
+
+EFI_STATUS
+EFIAPI
+Opd2513UfsLogEntry (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  UINT32      Cap, Ver, Hcs, Hce, Utrlrsr, McqCfg;
+  UINT64      Utrlba;
+  CHAR8       SmmuSummary[96];
+  CHAR8       UfsSummary[128];
+  UINT8       Cdb[16];
+  UINT8       Ocs, Resp, Scsi;
+  EFI_STATUS  Status;
+  UINT64      TotalBlocks;
+  UINT32      BlockSize;
+  UINT8       *SectorBuf;
+  BOOLEAN     WriteOk;
+
+  Cap     = UfsRd (REG_CAP);
+  Ver     = UfsRd (REG_VER);
+  Hcs     = UfsRd (REG_HCS);
+  Hce     = UfsRd (REG_HCE);
+  Utrlba  = ((UINT64)UfsRd (REG_UTRLBAU) << 32) | (UINT64)UfsRd (REG_UTRLBA);
+  Utrlrsr = UfsRd (REG_UTRLRSR);
+  McqCfg  = UfsRd (REG_MEM_CFG);
+
+  DEBUG ((
+    EFI_D_WARN,
+    "OPD2513UFSLOG: CAP=%08x VER=%08x HCS=%08x HCE=%08x UTRLBA=%016llx RSR=%x MCQ=%08x\n",
+    Cap, Ver, Hcs, Hce, Utrlba, Utrlrsr, McqCfg
+    ));
+
+  ZeroMem (SmmuSummary, sizeof (SmmuSummary));
+  (VOID)EnsureUfsSmmuBypass (SmmuSummary, sizeof (SmmuSummary));
+  DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: %a\n", SmmuSummary));
+
+  if (((Hce & 1U) == 0) || ((Hcs & HCS_DP) == 0)) {
+    DEBUG ((EFI_D_ERROR, "OPD2513UFSLOG: UFS host not enabled or device not present (HCE=%x HCS=%x)\n", Hce, Hcs));
+    return EFI_SUCCESS;
+  }
+
+  /* Allocate 4 KiB-aligned DMA structures in DXE memory */
+  mUtrlBuf = AllocatePages (1);
+  mUcdBuf  = AllocatePages (1);
+  mDataBuf = AllocatePages (MAX_XFER_SECTORS);
+  SectorBuf = AllocatePages (1);
+  if ((mUtrlBuf == NULL) || (mUcdBuf == NULL) || (mDataBuf == NULL) || (SectorBuf == NULL)) {
+    DEBUG ((EFI_D_ERROR, "OPD2513UFSLOG: DMA buffer allocation failed\n"));
+    return EFI_SUCCESS;
+  }
+
+  /* Program our own 1-slot UTRL list cleanly (saving ABL's registers) */
+  mSavedUtrlba  = Utrlba;
+  mSavedUtrlrsr = Utrlrsr;
+  mUseOwnList   = TRUE;
+
+  if (Utrlrsr != 0) {
+    UfsWr (REG_UTRLRSR, 0);
+    gBS->Stall (1000);
+  }
+  UfsWr (REG_UTRLBA, (UINT32)((UINT64)(UINTN)mUtrlBuf & 0xFFFFFFFFULL));
+  UfsWr (REG_UTRLBAU, (UINT32)((UINT64)(UINTN)mUtrlBuf >> 32));
+  UfsWr (REG_UTRLRSR, 1U);
+  gBS->Stall (500);
+
+  /* Stage 2: TEST UNIT READY (retry once after HIBERN8 exit if needed) */
+  ZeroMem (Cdb, sizeof (Cdb));
+  Cdb[0] = 0x00; /* TEST UNIT READY */
+  Status = UfsExecScsi (0, Cdb, 6, UTRD_DIR_NONE, NULL, 0, &Ocs, &Resp, &Scsi);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: TUR #1 %r (ocs=%x resp=%x scsi=%x), trying HIBERN8 exit\n", Status, Ocs, Resp, Scsi));
+    UfsTryHiberExit ();
+    gBS->Stall (2000);
+    Status = UfsExecScsi (0, Cdb, 6, UTRD_DIR_NONE, NULL, 0, &Ocs, &Resp, &Scsi);
+  }
+  DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: TUR status=%r (ocs=%x resp=%x scsi=%x)\n", Status, Ocs, Resp, Scsi));
+
+  /* INQUIRY (36 bytes) */
+  ZeroMem (Cdb, sizeof (Cdb));
+  Cdb[0] = 0x12;
+  Cdb[4] = 36;
+  ZeroMem (mDataBuf, 64);
+  Status = UfsExecScsi (0, Cdb, 6, UTRD_DIR_READ, mDataBuf, 36, &Ocs, &Resp, &Scsi);
+  CHAR8 Vendor[9], Product[17];
+  ZeroMem (Vendor, sizeof (Vendor));
+  ZeroMem (Product, sizeof (Product));
+  if (!EFI_ERROR (Status)) {
+    CopyMem (Vendor, mDataBuf + 8, 8);
+    CopyMem (Product, mDataBuf + 16, 16);
+    DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: INQUIRY vendor=[%a] product=[%a]\n", Vendor, Product));
+  }
+
+  /* READ CAPACITY(16) */
+  TotalBlocks = 0;
+  BlockSize   = 0;
+  ZeroMem (Cdb, sizeof (Cdb));
+  Cdb[0] = 0x9E; /* SERVICE ACTION IN (16) */
+  Cdb[1] = 0x10; /* READ CAPACITY (16) */
+  PutBe32 (Cdb + 10, 32);
+  ZeroMem (mDataBuf, 64);
+  Status = UfsExecScsi (0, Cdb, 16, UTRD_DIR_READ, mDataBuf, 32, &Ocs, &Resp, &Scsi);
+  if (!EFI_ERROR (Status)) {
+    TotalBlocks = GetBe64 (mDataBuf) + 1ULL;
+    BlockSize   = GetBe32 (mDataBuf + 8);
+    DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: CAP16 blocks=%llu sector=%u\n", TotalBlocks, BlockSize));
+  }
+
+  /* Stage 3: Verify GPT header at LBA 1 and rawdump entry at LBA 2 */
+  mGptRawdumpVerified = FALSE;
+  if ((BlockSize == UFS_SECTOR_SIZE) && (TotalBlocks > RAWDUMP_LAST_LBA)) {
+    Status = UfsReadBlocks (1, 1, SectorBuf);
+    if (!EFI_ERROR (Status) && (CompareMem (SectorBuf, "EFI PART", 8) == 0)) {
+      Status = UfsReadBlocks (2, 1, SectorBuf);
+      if (!EFI_ERROR (Status)) {
+        /* Partition 11 is index 10 (entry size 128 bytes) */
+        UINT8   *Ent      = SectorBuf + (10 * 128);
+        UINT64   FirstLba = *(UINT64 *)(Ent + 32);
+        UINT64   LastLba  = *(UINT64 *)(Ent + 40);
+        UINT16  *Name16   = (UINT16 *)(Ent + 56);
+        DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: GPT[11] first=%llu last=%llu rawdump=%u\n", FirstLba, LastLba, CheckUtf16NameEq (Name16, "rawdump")));
+        if ((FirstLba == LOG_FIRST_LBA) && (LastLba == RAWDUMP_LAST_LBA) && CheckUtf16NameEq (Name16, "rawdump")) {
+          mGptRawdumpVerified = TRUE;
+        }
+      }
+    }
+  }
+
+  /* Stage 4: Bounded write of OPD2513LOG01 header + full AdvancedLogger log into rawdump LBA 49736.. */
+  WriteOk = FALSE;
+  if (mGptRawdumpVerified) {
+    UINTN               LogLen = 0;
+    CHAR8              *LogText = CollectAdvancedLog (&LogLen);
+    OPD2513_LOG_HEADER *Hdr = (OPD2513_LOG_HEADER *)SectorBuf;
+
+    AsciiSPrint (
+      UfsSummary,
+      sizeof (UfsSummary),
+      "VER=%08x CAP=%08x %a/%a blk=%llu*%u %a",
+      Ver, Cap, Vendor, Product, TotalBlocks, BlockSize, SmmuSummary
+      );
+
+    ZeroMem (Hdr, sizeof (*Hdr));
+    CopyMem (Hdr->Magic, "OPD2513LOG01\0\0\0\0", 16);
+    Hdr->Version    = 1;
+    Hdr->Stage      = 1; /* UEFI */
+    Hdr->StatusCode = 0;
+    Hdr->Flags      = BIT1; /* ufs_rw_ok */
+    Hdr->BootSeq    = 1;
+    Hdr->LogBytes   = (UINT64)LogLen;
+    Hdr->PanicBytes = 0;
+    Hdr->FirstLba   = LOG_FIRST_LBA;
+    Hdr->MaxSectors = LOG_MAX_SECTORS;
+    AsciiStrCpyS (Hdr->Tag, sizeof (Hdr->Tag), "uefi-ufs-v1");
+    AsciiStrCpyS (Hdr->UfsInfo, sizeof (Hdr->UfsInfo), UfsSummary);
+    AsciiSPrint (
+      Hdr->Checkpoints,
+      sizeof (Hdr->Checkpoints),
+      "stage=UEFI\nufs_cap=0x%08x\nufs_ver=0x%08x\nufs_hcs=0x%08x\nufs_blocks=%llu\nsector_bytes=%u\nrawdump_verified=1\nlog_bytes=%u\n",
+      Cap, Ver, Hcs, TotalBlocks, BlockSize, (UINT32)LogLen
+      );
+
+    /* Write log body first starting at LBA LOG_FIRST_LBA + 1 */
+    EFI_STATUS BodySt = EFI_SUCCESS;
+    if ((LogText != NULL) && (LogLen > 0)) {
+      UINT64 CurLba = LOG_FIRST_LBA + 1ULL;
+      UINTN  Off = 0;
+      UINT8  *ChunkBuf = AllocateZeroPool (MAX_XFER_SECTORS * UFS_SECTOR_SIZE);
+      if (ChunkBuf != NULL) {
+        while (Off < LogLen) {
+          UINTN  Take = MIN (LogLen - Off, (UINTN)(MAX_XFER_SECTORS * UFS_SECTOR_SIZE));
+          UINT32 Secs = (UINT32)((Take + UFS_SECTOR_SIZE - 1U) / UFS_SECTOR_SIZE);
+          if (CurLba + Secs > LOG_FIRST_LBA + LOG_MAX_SECTORS) {
+            break;
+          }
+          ZeroMem (ChunkBuf, Secs * UFS_SECTOR_SIZE);
+          CopyMem (ChunkBuf, LogText + Off, Take);
+          BodySt = UfsWriteBlocksBounded (CurLba, Secs, ChunkBuf);
+          if (EFI_ERROR (BodySt)) {
+            break;
+          }
+          CurLba += Secs;
+          Off    += Take;
+        }
+        FreePool (ChunkBuf);
+      }
+    }
+
+    if (!EFI_ERROR (BodySt)) {
+      Status = UfsWriteBlocksBounded (LOG_FIRST_LBA, 1, Hdr);
+      if (!EFI_ERROR (Status)) {
+        UfsSyncCache ();
+        /* Read-back verification of sector 0 */
+        ZeroMem (SectorBuf, UFS_SECTOR_SIZE);
+        Status = UfsReadBlocks (LOG_FIRST_LBA, 1, SectorBuf);
+        if (!EFI_ERROR (Status) && (CompareMem (SectorBuf, "OPD2513LOG01\0\0\0\0", 16) == 0)) {
+          WriteOk = TRUE;
+          DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: PASS! Persisted %u log bytes to rawdump LBA %llu and verified read-back!\n", (UINT32)LogLen, LOG_FIRST_LBA));
+        }
+      }
+    }
+
+    if (LogText != NULL) {
+      FreePool (LogText);
+    }
+  } else {
+    DEBUG ((EFI_D_ERROR, "OPD2513UFSLOG: GPT/rawdump verification failed; refusing any UFS write.\n"));
+  }
+
+  /* Restore ABL UTRLBA before continuing or resetting */
+  if (mUseOwnList) {
+    UfsWr (REG_UTRLRSR, 0);
+    if (mSavedUtrlba != 0) {
+      UfsWr (REG_UTRLBA, (UINT32)(mSavedUtrlba & 0xFFFFFFFFULL));
+      UfsWr (REG_UTRLBAU, (UINT32)(mSavedUtrlba >> 32));
+      if (mSavedUtrlrsr != 0) {
+        UfsWr (REG_UTRLRSR, mSavedUtrlrsr);
+      }
+    }
+  }
+
+#if defined(OPD2513_UFS_AUTOREBOOT) && (OPD2513_UFS_AUTOREBOOT == 1)
+  if (WriteOk) {
+    DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: Auto-rebooting back to Android (_b) in 2s...\n"));
+    gBS->Stall (2000000);
+    gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  }
+#endif
+
+  return EFI_SUCCESS;
+}

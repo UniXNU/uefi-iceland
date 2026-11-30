@@ -76,11 +76,17 @@
   AdvancedLoggerLib|AdvLoggerPkg/Library/AdvancedLoggerLib/Dxe/AdvancedLoggerLib.inf
 
 [Components]
-  # UniXNU Boot Manager, Payload RamDisk, DarwinBoot Loader, and QR Firmware Log Exporter
+  # UniXNU Boot Manager, Payload RamDisk, DarwinBoot Loader, QR Firmware Log Exporter, and UFS Auto-Log Dumper
   UniXNUPkg/Application/UniXNU/UniXNU.inf
   UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
   UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
   UniXNUPkg/Driver/AdvancedLogDxe/AdvancedLogDxe.inf
   DarwinBootPkg/Driver/DarwinBoot.inf
+  Platforms/OnePlus/opd2513Pkg/Drivers/Opd2513UfsLogDxe/Opd2513UfsLogDxe.inf
   MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
   FatPkg/EnhancedFatDxe/Fat.inf
+
+[BuildOptions]
+!ifdef OPD2513_UFS_AUTOREBOOT
+  *_*_AARCH64_CC_FLAGS = -DOPD2513_UFS_AUTOREBOOT=$(OPD2513_UFS_AUTOREBOOT)
+!endif
