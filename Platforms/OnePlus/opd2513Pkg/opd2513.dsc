@@ -50,9 +50,6 @@
 
   # Platform PEI
   gQcomPkgTokenSpaceGuid.PcdPlatformType|"LA"
-!if $(OPD2513_VENDOR_HW) == 0
-  gQcomPkgTokenSpaceGuid.PcdBuildXblHobs|FALSE
-!endif
 
 [LibraryClasses]
   # Memory & QCOM Board Libraries
