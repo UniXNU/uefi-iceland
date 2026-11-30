@@ -13,6 +13,7 @@
 **/
 
 #include <Uefi.h>
+#include <Protocol/AdvancedLogger.h>
 #include <Library/AdvancedLoggerAccessLib.h>
 #include <Library/ArmLib.h>
 #include <Library/BaseLib.h>
