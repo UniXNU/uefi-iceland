@@ -44,6 +44,8 @@
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth|3392
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|2400
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|32
+  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferFontScale|3
+  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0
 
   # UniXNU AdvancedLogDxe QR export device model identifier
   gUniXNUPkgTokenSpaceGuid.PcdUniXNUDeviceModel|"opd2513"
