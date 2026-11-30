@@ -13,6 +13,11 @@
 .set CTRL_SPAN_BIT, BIT23
 
 ASM_FUNC (_ModuleEntryPoint)
+  // Save x0 (FDT pointer handed off by ABL / BootShim) before clobbering it.
+  mov   x20, x0
+  adr   x1, ASM_PFX (gSecEntryArg0)
+  str   x20, [x1]
+
   // Do Platform Specific Initialization
   bl    ASM_PFX (PlatformAssemblyInitialize)
 
@@ -61,3 +66,8 @@ ASM_PFX (MainEntryPoint):
 
   // Do Infinite Spin
   b     .
+
+.align 3
+.global ASM_PFX (gSecEntryArg0)
+ASM_PFX (gSecEntryArg0):
+  .quad 0

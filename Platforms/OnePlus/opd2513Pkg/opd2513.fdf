@@ -41,8 +41,9 @@ READ_LOCK_STATUS   = TRUE
   !include Include/DXE.inc
   !include Include/RAW.inc
 
-  # RAM Manager
-  INF SiliciumPkg/Drivers/RamManagerDxe/RamManagerDxe.inf
+  # RAM Manager disabled for pure open-source Mu path (OPD2513_VENDOR_HW = 0):
+  # RamManagerDxe asserts on missing QCOM proprietary DDRInfoDxe RAM Partition Protocol.
+  #INF SiliciumPkg/Drivers/RamManagerDxe/RamManagerDxe.inf
 
   # SmBios
   INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf

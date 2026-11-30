@@ -18,6 +18,13 @@
 
 #include "Sec.h"
 
+// First argument (x0, FDT pointer) saved by ModuleEntryPoint.S for UniXNURamDiskDxe.
+extern UINT64 gSecEntryArg0;
+
+STATIC CONST EFI_GUID mSiliciumEntryArgHobGuid = {
+  0xDAEE82E6, 0x8090, 0x4E72, { 0xBF, 0xB9, 0x78, 0xC1, 0x3C, 0xD4, 0xE3, 0x59 }
+};
+
 #ifndef MDEPKG_NDEBUG
 STATIC
 VOID
@@ -120,6 +127,12 @@ SecMain (VOID)
 
   // Build CPU HOB
   BuildCpuHob (ArmGetPhysicalAddressBits (), PcdGet8 (PcdPrePiCpuIoSize));
+
+  // Publish ABL/BootShim x0 (FDT pointer) so UniXNURamDiskDxe can locate initrd
+  if (gSecEntryArg0 != 0) {
+    UINT64 EntryArg = gSecEntryArg0;
+    BuildGuidDataHob (&mSiliciumEntryArgHobGuid, &EntryArg, sizeof (EntryArg));
+  }
 
   // Set the Boot Mode
   SetBootMode (BOOT_WITH_DEFAULT_SETTINGS);
