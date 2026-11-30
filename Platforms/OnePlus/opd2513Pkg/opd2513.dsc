@@ -61,11 +61,11 @@
   FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
   UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf
 
-  # Advanced Logger & QR Exporter Libraries (resolved from Common/Mu submodules)
+  # Advanced Logger & QR Exporter Libraries (mirrors DXE logs to FrameBufferSerialPortLib + RAM)
   AdvancedLoggerAccessLib|AdvLoggerPkg/Library/AdvancedLoggerAccessLib/AdvancedLoggerAccessLib.inf
   QrEncoderLib|MsGraphicsPkg/Library/QrEncoderLib/QrEncoderLib.inf
   AssertLib|AdvLoggerPkg/Library/AssertLib/AssertLib.inf
-  AdvancedLoggerHdwPortLib|AdvLoggerPkg/Library/AdvancedLoggerHdwPortLibNull/AdvancedLoggerHdwPortLibNull.inf
+  AdvancedLoggerHdwPortLib|AdvLoggerPkg/Library/AdvancedLoggerHdwPortLib/AdvancedLoggerHdwPortLib.inf
 
 [LibraryClasses.common.DXE_CORE]
   DebugLib|AdvLoggerPkg/Library/BaseDebugLibAdvancedLogger/BaseDebugLibAdvancedLogger.inf
