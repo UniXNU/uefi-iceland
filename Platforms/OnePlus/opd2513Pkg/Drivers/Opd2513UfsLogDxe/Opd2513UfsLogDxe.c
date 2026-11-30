@@ -51,8 +51,10 @@
 #define HCS_UCRDY           BIT3
 #define IS_UTRCS            BIT0
 #define IS_UHXS             BIT5
+#define IS_UHES             BIT6
 #define IS_UCCS             BIT10
 #define UIC_DME_HIBER_EXIT  0x18
+#define WLUN_UFS_DEVICE     0xD0U
 
 #define UFS_SECTOR_SIZE     4096U
 #define LOG_FIRST_LBA       49736ULL
@@ -112,6 +114,12 @@ UfsWr (
   ArmDataMemoryBarrier ();
 }
 
+#if 0
+/*
+ * NOTE: On SM8850P (canoe/kaanapali) under Gunyah EL2, touching apps-smmu@15000000
+ * global registers traps / resets the SoC. ABL leaves UFS DMA Stream 0x60 directly
+ * usable with physical addresses, matching UniXNU-iceland (SM8850P).
+ */
 STATIC
 inline
 UINT32
@@ -133,6 +141,7 @@ SmmuWr (
   MmioWrite32 (APPS_SMMU_BASE + Off, Val);
   ArmDataSynchronizationBarrier ();
 }
+#endif
 
 STATIC
 VOID
@@ -176,6 +185,7 @@ GetBe64 (
   return ((UINT64)GetBe32 (P) << 32) | (UINT64)GetBe32 (P + 4);
 }
 
+#if 0
 STATIC
 EFI_STATUS
 EnsureUfsSmmuBypass (
@@ -254,6 +264,7 @@ EnsureUfsSmmuBypass (
   AsciiSPrint (Summary, SummarySize, "SMMU(unmapped idr0=%08x idr1=%08x)", Idr0, Idr1);
   return EFI_SUCCESS;
 }
+#endif
 
 STATIC
 VOID
@@ -380,15 +391,17 @@ UfsExecScsi (
   }
 
   UcdPa = (UINT64)(UINTN)Ucd;
-  Utrd[0] = (1U << 28) | (Dir << 25); /* Command Type = UFS Storage (1), Data Direction */
-  Utrd[2] = 0x0FU;                    /* OCS = invalid before completion */
+  Utrd[0] = (1U << 28) | (Dir << 25) | (1U << 24); /* Command Type = UFS Storage (1), Dir, Interrupt */
+  Utrd[2] = 0x0FU;                                 /* OCS = invalid before completion */
   Utrd[4] = (UINT32)(UcdPa & 0xFFFFFFFFULL);
   Utrd[5] = (UINT32)(UcdPa >> 32);
-  Utrd[6] = (512U / 4U) | ((512U / 4U) << 16);
-  Utrd[7] = (1024U / 4U) | (PrdtCount << 16);
+  /* JESD223E UTRD DW6: [31:16]=RUO (512/4), [15:0]=RUL (512/4) */
+  Utrd[6] = ((512U / 4U) << 16) | (512U / 4U);
+  /* JESD223E UTRD DW7: [31:16]=PRDTO (1024/4), [15:0]=PRDTL (PrdtCount) */
+  Utrd[7] = ((1024U / 4U) << 16) | (PrdtCount & 0xFFFFU);
 
-  WriteBackDataCacheRange (Ucd, 4096);
-  WriteBackDataCacheRange (Utrd, 64);
+  WriteBackInvalidateDataCacheRange (Ucd, 4096);
+  WriteBackInvalidateDataCacheRange (Utrd, 64);
   ArmDataSynchronizationBarrier ();
 
   UfsWr (REG_IS, IS_UTRCS);
@@ -598,7 +611,7 @@ Opd2513UfsLogEntry (
   Hce     = UfsRd (REG_HCE);
   Utrlba  = ((UINT64)UfsRd (REG_UTRLBAU) << 32) | (UINT64)UfsRd (REG_UTRLBA);
   Utrlrsr = UfsRd (REG_UTRLRSR);
-  McqCfg  = UfsRd (REG_MEM_CFG);
+  McqCfg  = (Ver >= 0x400U) ? UfsRd (REG_MEM_CFG) : 0U;
 
   DEBUG ((
     EFI_D_WARN,
@@ -606,12 +619,15 @@ Opd2513UfsLogEntry (
     Cap, Ver, Hcs, Hce, Utrlba, Utrlrsr, McqCfg
     ));
 
-  ZeroMem (SmmuSummary, sizeof (SmmuSummary));
-  (VOID)EnsureUfsSmmuBypass (SmmuSummary, sizeof (SmmuSummary));
-  DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: %a\n", SmmuSummary));
+  AsciiSPrint (SmmuSummary, sizeof (SmmuSummary), "SMMU(bypass-by-ABL)");
 
   if (((Hce & 1U) == 0) || ((Hcs & HCS_DP) == 0)) {
     DEBUG ((EFI_D_ERROR, "OPD2513UFSLOG: UFS host not enabled or device not present (HCE=%x HCS=%x)\n", Hce, Hcs));
+    return EFI_SUCCESS;
+  }
+
+  if ((McqCfg & 1U) != 0) {
+    DEBUG ((EFI_D_ERROR, "OPD2513UFSLOG: UFS MCQ mode active (MEM_CFG=%08x), skipping legacy doorbell\n", McqCfg));
     return EFI_SUCCESS;
   }
 
@@ -632,22 +648,54 @@ Opd2513UfsLogEntry (
 
   if (Utrlrsr != 0) {
     UfsWr (REG_UTRLRSR, 0);
-    gBS->Stall (1000);
+    for (UINTN T = 0; T < 1000 && (UfsRd (REG_UTRLRSR) & 1U) != 0; T++) {
+      gBS->Stall (10);
+    }
   }
   UfsWr (REG_UTRLBA, (UINT32)((UINT64)(UINTN)mUtrlBuf & 0xFFFFFFFFULL));
   UfsWr (REG_UTRLBAU, (UINT32)((UINT64)(UINTN)mUtrlBuf >> 32));
   UfsWr (REG_UTRLRSR, 1U);
   gBS->Stall (500);
 
-  /* Stage 2: TEST UNIT READY (retry once after HIBERN8 exit if needed) */
+  /* Stage 2: Wake link if asleep (HIBERN8 + START STOP UNIT ACTIVE to W-LU 0xD0), then TEST UNIT READY */
+  UINT32 InitIs = UfsRd (REG_IS);
+  if (((InitIs & IS_UHES) != 0) && ((InitIs & IS_UHXS) == 0)) {
+    DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: Link in HIBERN8 (IS=%08x), waking...\n", InitIs));
+    UfsTryHiberExit ();
+    gBS->Stall (2000);
+    ZeroMem (Cdb, sizeof (Cdb));
+    Cdb[0] = 0x1B; /* START STOP UNIT */
+    Cdb[4] = 0x10; /* POWER CONDITION = ACTIVE (1 << 4) */
+    for (UINTN Try = 0; Try < 3; Try++) {
+      Status = UfsExecScsi (WLUN_UFS_DEVICE, Cdb, 6, UTRD_DIR_NONE, NULL, 0, &Ocs, &Resp, &Scsi);
+      if (!EFI_ERROR (Status)) {
+        break;
+      }
+      gBS->Stall (10000);
+    }
+    DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: SSU(0xD0) status=%r (ocs=%x resp=%x scsi=%x)\n", Status, Ocs, Resp, Scsi));
+  }
+
   ZeroMem (Cdb, sizeof (Cdb));
   Cdb[0] = 0x00; /* TEST UNIT READY */
   Status = UfsExecScsi (0, Cdb, 6, UTRD_DIR_NONE, NULL, 0, &Ocs, &Resp, &Scsi);
   if (EFI_ERROR (Status)) {
-    DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: TUR #1 %r (ocs=%x resp=%x scsi=%x), trying HIBERN8 exit\n", Status, Ocs, Resp, Scsi));
+    DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: TUR #1 %r (ocs=%x resp=%x scsi=%x), trying wake sequence\n", Status, Ocs, Resp, Scsi));
     UfsTryHiberExit ();
     gBS->Stall (2000);
-    Status = UfsExecScsi (0, Cdb, 6, UTRD_DIR_NONE, NULL, 0, &Ocs, &Resp, &Scsi);
+    ZeroMem (Cdb, sizeof (Cdb));
+    Cdb[0] = 0x1B;
+    Cdb[4] = 0x10;
+    (VOID)UfsExecScsi (WLUN_UFS_DEVICE, Cdb, 6, UTRD_DIR_NONE, NULL, 0, &Ocs, &Resp, &Scsi);
+    ZeroMem (Cdb, sizeof (Cdb));
+    Cdb[0] = 0x00;
+    for (UINTN Try = 0; Try < 5; Try++) {
+      gBS->Stall (20000);
+      Status = UfsExecScsi (0, Cdb, 6, UTRD_DIR_NONE, NULL, 0, &Ocs, &Resp, &Scsi);
+      if (!EFI_ERROR (Status)) {
+        break;
+      }
+    }
   }
   DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: TUR status=%r (ocs=%x resp=%x scsi=%x)\n", Status, Ocs, Resp, Scsi));
 
@@ -726,7 +774,7 @@ Opd2513UfsLogEntry (
     Hdr->PanicBytes = 0;
     Hdr->FirstLba   = LOG_FIRST_LBA;
     Hdr->MaxSectors = LOG_MAX_SECTORS;
-    AsciiStrCpyS (Hdr->Tag, sizeof (Hdr->Tag), "uefi-ufs-v1");
+    AsciiStrCpyS (Hdr->Tag, sizeof (Hdr->Tag), "uefi-ufs-v2");
     AsciiStrCpyS (Hdr->UfsInfo, sizeof (Hdr->UfsInfo), UfsSummary);
     AsciiSPrint (
       Hdr->Checkpoints,
