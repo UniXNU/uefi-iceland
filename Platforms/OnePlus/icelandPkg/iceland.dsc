@@ -5,15 +5,15 @@
 ##
 
 [Defines]
-  PLATFORM_NAME                  = opd2513
+  PLATFORM_NAME                  = iceland
   PLATFORM_GUID                  = 7A4C2B91-8D5F-4E2A-9B10-251300006547
   PLATFORM_VERSION               = 0.1
   DSC_SPECIFICATION              = 0x00010005
-  OUTPUT_DIRECTORY               = Build/opd2513Pkg
+  OUTPUT_DIRECTORY               = Build/icelandPkg
   SUPPORTED_ARCHITECTURES        = AARCH64
   BUILD_TARGETS                  = RELEASE|DEBUG
   SKUID_IDENTIFIER               = DEFAULT
-  FLASH_DEFINITION               = opd2513Pkg/opd2513.fdf
+  FLASH_DEFINITION               = icelandPkg/iceland.fdf
   USE_CUSTOM_DISPLAY_DRIVER      = 0
 
   # 0 = Pure open-source Mu/EDK2 drivers (keeps ABL continuous splash display active).
@@ -48,7 +48,7 @@
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|32
 
   # UniXNU AdvancedLogDxe QR export device model identifier
-  gUniXNUPkgTokenSpaceGuid.PcdUniXNUDeviceModel|"opd2513"
+  gUniXNUPkgTokenSpaceGuid.PcdUniXNUDeviceModel|"iceland"
 
   # Capture DEBUG_INFO (UniXNU / DarwinBoot logs) alongside WARN/ERROR/LOAD in AdvancedLogger
   gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x8000004F
@@ -58,8 +58,8 @@
 
 [LibraryClasses]
   # Memory & QCOM Board Libraries
-  MemoryMapLib|opd2513Pkg/Library/MemoryMapLib/MemoryMapLib.inf
-  ConfigurationMapLib|opd2513Pkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf
+  MemoryMapLib|icelandPkg/Library/MemoryMapLib/MemoryMapLib.inf
+  ConfigurationMapLib|icelandPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf
 
   # UniXNU & FDT Libraries
   HobLib|MdePkg/Library/DxeHobLib/DxeHobLib.inf
@@ -87,7 +87,7 @@
   UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
   UniXNUPkg/Driver/AdvancedLogDxe/AdvancedLogDxe.inf
   DarwinBootPkg/Driver/DarwinBoot.inf
-  Platforms/OnePlus/opd2513Pkg/Drivers/Opd2513UfsLogDxe/Opd2513UfsLogDxe.inf
+  Platforms/OnePlus/icelandPkg/Drivers/Opd2513UfsLogDxe/Opd2513UfsLogDxe.inf
   MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
   FatPkg/EnhancedFatDxe/Fat.inf
 

@@ -55,7 +55,7 @@ READ_LOCK_STATUS   = TRUE
   # Device Tree (live OPD2513 FDT from Phase 0)
   INF EmbeddedPkg/Drivers/DtPlatformDxe/DtPlatformDxe.inf
   FILE FREEFORM = 25462CDA-221F-47DF-AC1D-259CFAA4E326 {
-    SECTION RAW = opd2513Pkg/FdtBlob/kaanapali-oneplus-opd2513.dtb
+    SECTION RAW = icelandPkg/FdtBlob/kaanapali-oneplus-iceland.dtb
     SECTION UI = "DeviceTreeBlob"
   }
 
@@ -65,7 +65,7 @@ READ_LOCK_STATUS   = TRUE
   INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
   INF UniXNUPkg/Driver/AdvancedLogDxe/AdvancedLogDxe.inf
   INF DarwinBootPkg/Driver/DarwinBoot.inf
-  INF Platforms/OnePlus/opd2513Pkg/Drivers/Opd2513UfsLogDxe/Opd2513UfsLogDxe.inf
+  INF Platforms/OnePlus/icelandPkg/Drivers/Opd2513UfsLogDxe/Opd2513UfsLogDxe.inf
 
   !include QcomPkg/Extra.fdf.inc
 
