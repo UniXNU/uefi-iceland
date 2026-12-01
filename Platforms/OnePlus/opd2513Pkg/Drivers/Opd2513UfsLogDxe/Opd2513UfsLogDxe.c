@@ -13,7 +13,10 @@
 **/
 
 #include <Uefi.h>
+#include <Guid/EventGroup.h>
 #include <Protocol/AdvancedLogger.h>
+#include <Protocol/BlockIo.h>
+#include <Protocol/DevicePath.h>
 #include <Library/AdvancedLoggerAccessLib.h>
 #include <Library/ArmLib.h>
 #include <Library/BaseLib.h>
@@ -87,10 +90,157 @@ typedef struct {
 STATIC UINT8   *mUtrlBuf = NULL;
 STATIC UINT8   *mUcdBuf  = NULL;
 STATIC UINT8   *mDataBuf = NULL;
+STATIC UINT8   *mSectorBuf = NULL;
+STATIC UINT8   *mChunkBuf  = NULL;
 STATIC UINT64   mSavedUtrlba = 0;
 STATIC UINT32   mSavedUtrlrsr = 0;
 STATIC BOOLEAN  mUseOwnList = FALSE;
 STATIC BOOLEAN  mGptRawdumpVerified = FALSE;
+STATIC CHAR8    mUfsSummary[128];
+STATIC UINT32   mCap = 0, mVer = 0, mHcs = 0;
+STATIC UINT64   mTotalBlocks = 0;
+STATIC UINT32   mBlockSize = 0;
+STATIC EFI_EVENT mWdtTimerEvent = NULL;
+STATIC EFI_EVENT mEbsEvent = NULL;
+
+/* Embedded FAT payload published as read-only BlockIo when appended after SILICIUM_UEFI.fd */
+#define OPD2513_PAYLOAD_COOKIE_ADDR 0xC6C00000ULL
+#define OPD2513_PAYLOAD_MAGIC       0x4F50443235313350ULL /* "OPD2513P" */
+#define OPD2513_BLK_SIZE            512U
+
+#pragma pack(1)
+typedef struct {
+  VENDOR_DEVICE_PATH        Vendor;
+  EFI_DEVICE_PATH_PROTOCOL  End;
+} OPD2513_RAMDISK_DP;
+#pragma pack()
+
+STATIC OPD2513_RAMDISK_DP mPayloadDp = {
+  {
+    { HARDWARE_DEVICE_PATH, HW_VENDOR_DP, { (UINT8)sizeof (VENDOR_DEVICE_PATH), (UINT8)(sizeof (VENDOR_DEVICE_PATH) >> 8) } },
+    { 0x4F504432, 0x2513, 0x4885, { 0xA0, 0x02, 0x50, 0x41, 0x59, 0x4C, 0x4F, 0x44 } }
+  },
+  { END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, { sizeof (EFI_DEVICE_PATH_PROTOCOL), 0 } }
+};
+
+STATIC UINT8              *mPayloadBase = NULL;
+STATIC EFI_BLOCK_IO_MEDIA  mPayloadMedia;
+
+STATIC EFI_STATUS EFIAPI PayloadBlkReset (IN EFI_BLOCK_IO_PROTOCOL *This, IN BOOLEAN ExtendedVerification)
+{
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS EFIAPI PayloadBlkRead (
+  IN  EFI_BLOCK_IO_PROTOCOL  *This,
+  IN  UINT32                  MediaId,
+  IN  EFI_LBA                 Lba,
+  IN  UINTN                   BufferSize,
+  OUT VOID                   *Buffer
+  )
+{
+  if ((Buffer == NULL) || (mPayloadBase == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  if (MediaId != mPayloadMedia.MediaId) {
+    return EFI_MEDIA_CHANGED;
+  }
+  if (BufferSize == 0) {
+    return EFI_SUCCESS;
+  }
+  if ((BufferSize % OPD2513_BLK_SIZE) != 0) {
+    return EFI_BAD_BUFFER_SIZE;
+  }
+  UINT64 Blocks = BufferSize / OPD2513_BLK_SIZE;
+  if ((Lba > mPayloadMedia.LastBlock) || (Blocks > mPayloadMedia.LastBlock - Lba + 1)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  CopyMem (Buffer, mPayloadBase + (Lba * OPD2513_BLK_SIZE), BufferSize);
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS EFIAPI PayloadBlkWrite (
+  IN EFI_BLOCK_IO_PROTOCOL  *This,
+  IN UINT32                  MediaId,
+  IN EFI_LBA                 Lba,
+  IN UINTN                   BufferSize,
+  IN VOID                   *Buffer
+  )
+{
+  return EFI_WRITE_PROTECTED;
+}
+
+STATIC EFI_STATUS EFIAPI PayloadBlkFlush (IN EFI_BLOCK_IO_PROTOCOL *This)
+{
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_BLOCK_IO_PROTOCOL mPayloadBlkIo = {
+  EFI_BLOCK_IO_PROTOCOL_REVISION,
+  &mPayloadMedia,
+  PayloadBlkReset,
+  PayloadBlkRead,
+  PayloadBlkWrite,
+  PayloadBlkFlush
+};
+
+STATIC
+VOID
+PublishEmbeddedPayload (
+  VOID
+  )
+{
+  UINT64      HdrAddr;
+  BOOLEAN     InMappedRam;
+  UINT64      Magic;
+  UINT64      Size;
+  EFI_HANDLE  Handle;
+  EFI_STATUS  Status;
+
+  HdrAddr = *(volatile UINT64 *)(UINTN)OPD2513_PAYLOAD_COOKIE_ADDR;
+  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: BootShim trailer addr=0x%016llx\n", HdrAddr));
+
+  InMappedRam =
+    ((HdrAddr >= 0x82800000ULL) && (HdrAddr < 0x8AA00000ULL)) ||
+    ((HdrAddr >= 0xB00F0000ULL) && (HdrAddr < 0xD7800000ULL)) ||
+    ((HdrAddr >= 0x8C0000000ULL) && (HdrAddr < 0xBC0000000ULL));
+  if (!InMappedRam) {
+    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: trailer addr outside mapped RAM, skipping\n"));
+    return;
+  }
+
+  Magic = *(CONST UINT64 *)(UINTN)HdrAddr;
+  Size  = *(CONST UINT64 *)(UINTN)(HdrAddr + 8);
+  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: header magic=0x%016llx size=0x%llx\n", Magic, Size));
+  if ((Magic != OPD2513_PAYLOAD_MAGIC) || (Size < OPD2513_BLK_SIZE) ||
+      (Size > 512ULL * 1024 * 1024) || ((Size % OPD2513_BLK_SIZE) != 0))
+  {
+    return;
+  }
+
+  mPayloadBase                   = (UINT8 *)(UINTN)(HdrAddr + 16);
+  mPayloadMedia.MediaId          = 1;
+  mPayloadMedia.RemovableMedia   = FALSE;
+  mPayloadMedia.MediaPresent     = TRUE;
+  mPayloadMedia.LogicalPartition = FALSE;
+  mPayloadMedia.ReadOnly         = TRUE;
+  mPayloadMedia.WriteCaching     = FALSE;
+  mPayloadMedia.BlockSize        = OPD2513_BLK_SIZE;
+  mPayloadMedia.IoAlign          = 1;
+  mPayloadMedia.LastBlock        = (Size / OPD2513_BLK_SIZE) - 1;
+
+  Handle = NULL;
+  Status = gBS->InstallMultipleProtocolInterfaces (
+                  &Handle,
+                  &gEfiDevicePathProtocolGuid,
+                  &mPayloadDp,
+                  &gEfiBlockIoProtocolGuid,
+                  &mPayloadBlkIo,
+                  NULL
+                  );
+  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: published BlockIo at 0x%llx (%llu MiB) -> %r\n",
+          (UINT64)(UINTN)mPayloadBase, Size >> 20, Status));
+}
 
 STATIC
 inline
@@ -586,6 +736,209 @@ CheckUtf16NameEq (
   return (Name[Idx] == 0);
 }
 
+STATIC
+BOOLEAN
+FlushLogNow (
+  IN CONST CHAR8  *Tag,
+  IN BOOLEAN       UseOwnListNow
+  )
+{
+  UINTN               LogLen = 0;
+  CHAR8              *LogText;
+  OPD2513_LOG_HEADER *Hdr;
+  EFI_STATUS          BodySt = EFI_SUCCESS;
+  EFI_STATUS          Status;
+  BOOLEAN             Ok = FALSE;
+  UINT64              SavedBa = 0;
+  UINT32              SavedRsr = 0;
+
+  if (!mGptRawdumpVerified || (mSectorBuf == NULL) || (mChunkBuf == NULL) || (mUtrlBuf == NULL)) {
+    return FALSE;
+  }
+
+  if (UseOwnListNow) {
+    SavedBa  = ((UINT64)UfsRd (REG_UTRLBAU) << 32) | (UINT64)UfsRd (REG_UTRLBA);
+    SavedRsr = UfsRd (REG_UTRLRSR);
+    if ((SavedRsr & 1U) != 0) {
+      UfsWr (REG_UTRLRSR, 0);
+      for (UINTN T = 0; T < 1000 && (UfsRd (REG_UTRLRSR) & 1U) != 0; T++) {
+        gBS->Stall (10);
+      }
+    }
+    UfsWr (REG_UTRLBA, (UINT32)((UINT64)(UINTN)mUtrlBuf & 0xFFFFFFFFULL));
+    UfsWr (REG_UTRLBAU, (UINT32)((UINT64)(UINTN)mUtrlBuf >> 32));
+    UfsWr (REG_UTRLRSR, 1U);
+    gBS->Stall (500);
+  }
+
+  LogText = CollectAdvancedLog (&LogLen);
+  Hdr     = (OPD2513_LOG_HEADER *)mSectorBuf;
+
+  ZeroMem (Hdr, sizeof (*Hdr));
+  CopyMem (Hdr->Magic, "OPD2513LOG01\0\0\0\0", 16);
+  Hdr->Version    = 1;
+  Hdr->Stage      = 1;
+  Hdr->StatusCode = 0;
+  Hdr->Flags      = BIT1;
+  Hdr->BootSeq    = 1;
+  Hdr->LogBytes   = (UINT64)LogLen;
+  Hdr->PanicBytes = 0;
+  Hdr->FirstLba   = LOG_FIRST_LBA;
+  Hdr->MaxSectors = LOG_MAX_SECTORS;
+  AsciiStrCpyS (Hdr->Tag, sizeof (Hdr->Tag), Tag);
+  AsciiStrCpyS (Hdr->UfsInfo, sizeof (Hdr->UfsInfo), mUfsSummary);
+  AsciiSPrint (
+    Hdr->Checkpoints,
+    sizeof (Hdr->Checkpoints),
+    "stage=UEFI\ntag=%a\nufs_cap=0x%08x\nufs_ver=0x%08x\nufs_hcs=0x%08x\nufs_blocks=%llu\nsector_bytes=%u\nrawdump_verified=1\nlog_bytes=%u\n",
+    Tag, mCap, mVer, mHcs, mTotalBlocks, mBlockSize, (UINT32)LogLen
+    );
+
+  if ((LogText != NULL) && (LogLen > 0)) {
+    UINT64 CurLba = LOG_FIRST_LBA + 1ULL;
+    UINTN  Off = 0;
+    while (Off < LogLen) {
+      UINTN  Take = MIN (LogLen - Off, (UINTN)(MAX_XFER_SECTORS * UFS_SECTOR_SIZE));
+      UINT32 Secs = (UINT32)((Take + UFS_SECTOR_SIZE - 1U) / UFS_SECTOR_SIZE);
+      if (CurLba + Secs > LOG_FIRST_LBA + LOG_MAX_SECTORS) {
+        break;
+      }
+      ZeroMem (mChunkBuf, Secs * UFS_SECTOR_SIZE);
+      CopyMem (mChunkBuf, LogText + Off, Take);
+      BodySt = UfsWriteBlocksBounded (CurLba, Secs, mChunkBuf);
+      if (EFI_ERROR (BodySt)) {
+        break;
+      }
+      CurLba += Secs;
+      Off    += Take;
+    }
+  }
+
+  if (!EFI_ERROR (BodySt)) {
+    Status = UfsWriteBlocksBounded (LOG_FIRST_LBA, 1, Hdr);
+    if (!EFI_ERROR (Status)) {
+      UfsSyncCache ();
+      ZeroMem (mSectorBuf, UFS_SECTOR_SIZE);
+      Status = UfsReadBlocks (LOG_FIRST_LBA, 1, mSectorBuf);
+      if (!EFI_ERROR (Status) && (CompareMem (mSectorBuf, "OPD2513LOG01\0\0\0\0", 16) == 0)) {
+        Ok = TRUE;
+      }
+    }
+  }
+
+  if (LogText != NULL) {
+    FreePool (LogText);
+  }
+
+  if (UseOwnListNow) {
+    UfsWr (REG_UTRLRSR, 0);
+    if (SavedBa != 0) {
+      UfsWr (REG_UTRLBA, (UINT32)(SavedBa & 0xFFFFFFFFULL));
+      UfsWr (REG_UTRLBAU, (UINT32)(SavedBa >> 32));
+      if (SavedRsr != 0) {
+        UfsWr (REG_UTRLRSR, SavedRsr);
+      }
+    }
+  }
+
+  return Ok;
+}
+
+/* Qualcomm Gunyah EL2 Hardware Watchdog SMC IDs (verified in UniXNU-sheng BootResetCore.h) */
+#define GH_WDT_CONTROL     0x86000005ULL
+#define GH_WDT_STATUS      0x86000006ULL
+#define GH_WDT_PING        0x86000007ULL
+#define GH_WDT_SET_TIME    0x86000008ULL
+#define GH_WDT_ENABLE      3ULL
+#define GH_WDT_DISABLE     2ULL
+#define GH_WDT_BARK_MS     18000ULL
+#define GH_WDT_BITE_MS     20000ULL
+
+/* Fallback SM8850P APSS qcom,msm-watchdog MMIO (live.dts: qcom,wdt@17600000, 32768 Hz sleep clk) */
+#define QCOM_WDT_BASE      0x17600000ULL
+#define QCOM_WDT_RST       0x04U
+#define QCOM_WDT_EN        0x08U
+#define QCOM_WDT_BARK_TIME 0x10U
+#define QCOM_WDT_BITE_TIME 0x14U
+
+STATIC INT64 mHwWdtStatus = -1;
+
+STATIC
+INT64
+GunyahWdtSmc (
+  IN UINT64  Func,
+  IN UINT64  Arg1,
+  IN UINT64  Arg2
+  )
+{
+  register UINT64 X0 __asm__("x0") = Func;
+  register UINT64 X1 __asm__("x1") = Arg1;
+  register UINT64 X2 __asm__("x2") = Arg2;
+  register UINT64 X3 __asm__("x3") = 0;
+
+  __asm__ volatile (
+    "smc #0"
+    : "+r" (X0), "+r" (X1), "+r" (X2), "+r" (X3)
+    :
+    : "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+      "x12", "x13", "x14", "x15", "x16", "x17"
+  );
+  return (INT64)X0;
+}
+
+STATIC
+VOID
+ArmHardwareWatchdogForHandoff (
+  VOID
+  )
+{
+  if (mHwWdtStatus == 0) {
+    INT64 StTime = GunyahWdtSmc (GH_WDT_SET_TIME, GH_WDT_BARK_MS, GH_WDT_BITE_MS);
+    INT64 StEn   = GunyahWdtSmc (GH_WDT_CONTROL, GH_WDT_ENABLE, 0);
+    INT64 StPing = GunyahWdtSmc (GH_WDT_PING, 0, 0);
+    DEBUG ((EFI_D_WARN, "OPD2513WDT: Armed Gunyah HW WDT (20s bite): set=%lld en=%lld ping=%lld\n", StTime, StEn, StPing));
+  } else {
+    /* Fallback to qcom,wdt@17600000 direct MMIO (32768 Hz: 18s bark / 20s bite) */
+    MmioWrite32 (QCOM_WDT_BASE + QCOM_WDT_EN, 0);
+    MmioWrite32 (QCOM_WDT_BASE + QCOM_WDT_BARK_TIME, 18U * 32768U);
+    MmioWrite32 (QCOM_WDT_BASE + QCOM_WDT_BITE_TIME, 20U * 32768U);
+    MmioWrite32 (QCOM_WDT_BASE + QCOM_WDT_EN, 1U);
+    MmioWrite32 (QCOM_WDT_BASE + QCOM_WDT_RST, 1U);
+    ArmDataSynchronizationBarrier ();
+    DEBUG ((EFI_D_WARN, "OPD2513WDT: Armed qcom,wdt@17600000 MMIO HW WDT (20s bite)\n"));
+  }
+}
+
+STATIC
+VOID
+EFIAPI
+OnExitBootServices (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  if (mWdtTimerEvent != NULL) {
+    gBS->SetTimer (mWdtTimerEvent, TimerCancel, 0);
+  }
+  DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: ExitBootServices -> arming 20s HW WDT & flushing post-BDS log before XNU entry!\n"));
+  ArmHardwareWatchdogForHandoff ();
+  (VOID)FlushLogNow ("uefi-ebs-v4", TRUE);
+}
+
+STATIC
+VOID
+EFIAPI
+OnBdsWatchdogTimeout (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: BDS 25s watchdog fired -> flushing log and resetting to Android!\n"));
+  (VOID)FlushLogNow ("uefi-bds-wdt", TRUE);
+  gBS->Stall (500000);
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+}
+
 EFI_STATUS
 EFIAPI
 Opd2513UfsLogEntry (
@@ -596,14 +949,19 @@ Opd2513UfsLogEntry (
   UINT32      Cap, Ver, Hcs, Hce, Utrlrsr, McqCfg;
   UINT64      Utrlba;
   CHAR8       SmmuSummary[96];
-  CHAR8       UfsSummary[128];
   UINT8       Cdb[16];
   UINT8       Ocs, Resp, Scsi;
   EFI_STATUS  Status;
   UINT64      TotalBlocks;
   UINT32      BlockSize;
-  UINT8       *SectorBuf;
   BOOLEAN     WriteOk;
+
+  /* Probe Qualcomm Gunyah EL2 Hardware Watchdog SMC availability */
+  mHwWdtStatus = GunyahWdtSmc (GH_WDT_STATUS, 0, 0);
+  DEBUG ((EFI_D_WARN, "OPD2513WDT: Gunyah SMC WDT status=%lld\n", mHwWdtStatus));
+
+  /* Publish optional embedded FAT payload appended after SILICIUM_UEFI.fd (Android 16 v4 ABL) */
+  PublishEmbeddedPayload ();
 
   Cap     = UfsRd (REG_CAP);
   Ver     = UfsRd (REG_VER);
@@ -632,11 +990,12 @@ Opd2513UfsLogEntry (
   }
 
   /* Allocate 4 KiB-aligned DMA structures in DXE memory */
-  mUtrlBuf = AllocatePages (1);
-  mUcdBuf  = AllocatePages (1);
-  mDataBuf = AllocatePages (MAX_XFER_SECTORS);
-  SectorBuf = AllocatePages (1);
-  if ((mUtrlBuf == NULL) || (mUcdBuf == NULL) || (mDataBuf == NULL) || (SectorBuf == NULL)) {
+  mUtrlBuf   = AllocatePages (1);
+  mUcdBuf    = AllocatePages (1);
+  mDataBuf   = AllocatePages (MAX_XFER_SECTORS);
+  mSectorBuf = AllocatePages (1);
+  mChunkBuf  = AllocateZeroPool (MAX_XFER_SECTORS * UFS_SECTOR_SIZE);
+  if ((mUtrlBuf == NULL) || (mUcdBuf == NULL) || (mDataBuf == NULL) || (mSectorBuf == NULL) || (mChunkBuf == NULL)) {
     DEBUG ((EFI_D_ERROR, "OPD2513UFSLOG: DMA buffer allocation failed\n"));
     return EFI_SUCCESS;
   }
@@ -732,12 +1091,12 @@ Opd2513UfsLogEntry (
   /* Stage 3: Verify GPT header at LBA 1 and rawdump entry at LBA 2 */
   mGptRawdumpVerified = FALSE;
   if ((BlockSize == UFS_SECTOR_SIZE) && (TotalBlocks > RAWDUMP_LAST_LBA)) {
-    Status = UfsReadBlocks (1, 1, SectorBuf);
-    if (!EFI_ERROR (Status) && (CompareMem (SectorBuf, "EFI PART", 8) == 0)) {
-      Status = UfsReadBlocks (2, 1, SectorBuf);
+    Status = UfsReadBlocks (1, 1, mSectorBuf);
+    if (!EFI_ERROR (Status) && (CompareMem (mSectorBuf, "EFI PART", 8) == 0)) {
+      Status = UfsReadBlocks (2, 1, mSectorBuf);
       if (!EFI_ERROR (Status)) {
         /* Partition 11 is index 10 (entry size 128 bytes) */
-        UINT8   *Ent      = SectorBuf + (10 * 128);
+        UINT8   *Ent      = mSectorBuf + (10 * 128);
         UINT64   FirstLba = *(UINT64 *)(Ent + 32);
         UINT64   LastLba  = *(UINT64 *)(Ent + 40);
         UINT16  *Name16   = (UINT16 *)(Ent + 56);
@@ -749,82 +1108,24 @@ Opd2513UfsLogEntry (
     }
   }
 
+  mCap         = Cap;
+  mVer         = Ver;
+  mHcs         = Hcs;
+  mTotalBlocks = TotalBlocks;
+  mBlockSize   = BlockSize;
+  AsciiSPrint (
+    mUfsSummary,
+    sizeof (mUfsSummary),
+    "VER=%08x CAP=%08x %a/%a blk=%llu*%u %a",
+    Ver, Cap, Vendor, Product, TotalBlocks, BlockSize, SmmuSummary
+    );
+
   /* Stage 4: Bounded write of OPD2513LOG01 header + full AdvancedLogger log into rawdump LBA 49736.. */
   WriteOk = FALSE;
   if (mGptRawdumpVerified) {
-    UINTN               LogLen = 0;
-    CHAR8              *LogText = CollectAdvancedLog (&LogLen);
-    OPD2513_LOG_HEADER *Hdr = (OPD2513_LOG_HEADER *)SectorBuf;
-
-    AsciiSPrint (
-      UfsSummary,
-      sizeof (UfsSummary),
-      "VER=%08x CAP=%08x %a/%a blk=%llu*%u %a",
-      Ver, Cap, Vendor, Product, TotalBlocks, BlockSize, SmmuSummary
-      );
-
-    ZeroMem (Hdr, sizeof (*Hdr));
-    CopyMem (Hdr->Magic, "OPD2513LOG01\0\0\0\0", 16);
-    Hdr->Version    = 1;
-    Hdr->Stage      = 1; /* UEFI */
-    Hdr->StatusCode = 0;
-    Hdr->Flags      = BIT1; /* ufs_rw_ok */
-    Hdr->BootSeq    = 1;
-    Hdr->LogBytes   = (UINT64)LogLen;
-    Hdr->PanicBytes = 0;
-    Hdr->FirstLba   = LOG_FIRST_LBA;
-    Hdr->MaxSectors = LOG_MAX_SECTORS;
-    AsciiStrCpyS (Hdr->Tag, sizeof (Hdr->Tag), "uefi-ufs-v2");
-    AsciiStrCpyS (Hdr->UfsInfo, sizeof (Hdr->UfsInfo), UfsSummary);
-    AsciiSPrint (
-      Hdr->Checkpoints,
-      sizeof (Hdr->Checkpoints),
-      "stage=UEFI\nufs_cap=0x%08x\nufs_ver=0x%08x\nufs_hcs=0x%08x\nufs_blocks=%llu\nsector_bytes=%u\nrawdump_verified=1\nlog_bytes=%u\n",
-      Cap, Ver, Hcs, TotalBlocks, BlockSize, (UINT32)LogLen
-      );
-
-    /* Write log body first starting at LBA LOG_FIRST_LBA + 1 */
-    EFI_STATUS BodySt = EFI_SUCCESS;
-    if ((LogText != NULL) && (LogLen > 0)) {
-      UINT64 CurLba = LOG_FIRST_LBA + 1ULL;
-      UINTN  Off = 0;
-      UINT8  *ChunkBuf = AllocateZeroPool (MAX_XFER_SECTORS * UFS_SECTOR_SIZE);
-      if (ChunkBuf != NULL) {
-        while (Off < LogLen) {
-          UINTN  Take = MIN (LogLen - Off, (UINTN)(MAX_XFER_SECTORS * UFS_SECTOR_SIZE));
-          UINT32 Secs = (UINT32)((Take + UFS_SECTOR_SIZE - 1U) / UFS_SECTOR_SIZE);
-          if (CurLba + Secs > LOG_FIRST_LBA + LOG_MAX_SECTORS) {
-            break;
-          }
-          ZeroMem (ChunkBuf, Secs * UFS_SECTOR_SIZE);
-          CopyMem (ChunkBuf, LogText + Off, Take);
-          BodySt = UfsWriteBlocksBounded (CurLba, Secs, ChunkBuf);
-          if (EFI_ERROR (BodySt)) {
-            break;
-          }
-          CurLba += Secs;
-          Off    += Take;
-        }
-        FreePool (ChunkBuf);
-      }
-    }
-
-    if (!EFI_ERROR (BodySt)) {
-      Status = UfsWriteBlocksBounded (LOG_FIRST_LBA, 1, Hdr);
-      if (!EFI_ERROR (Status)) {
-        UfsSyncCache ();
-        /* Read-back verification of sector 0 */
-        ZeroMem (SectorBuf, UFS_SECTOR_SIZE);
-        Status = UfsReadBlocks (LOG_FIRST_LBA, 1, SectorBuf);
-        if (!EFI_ERROR (Status) && (CompareMem (SectorBuf, "OPD2513LOG01\0\0\0\0", 16) == 0)) {
-          WriteOk = TRUE;
-          DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: PASS! Persisted %u log bytes to rawdump LBA %llu and verified read-back!\n", (UINT32)LogLen, LOG_FIRST_LBA));
-        }
-      }
-    }
-
-    if (LogText != NULL) {
-      FreePool (LogText);
+    WriteOk = FlushLogNow ("uefi-ufs-v3", FALSE);
+    if (WriteOk) {
+      DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: PASS! Persisted DXE log to rawdump LBA %llu!\n", LOG_FIRST_LBA));
     }
   } else {
     DEBUG ((EFI_D_ERROR, "OPD2513UFSLOG: GPT/rawdump verification failed; refusing any UFS write.\n"));
@@ -847,6 +1148,21 @@ Opd2513UfsLogEntry (
     DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: Auto-rebooting back to Android (_b) in 2s...\n"));
     gBS->Stall (2000000);
     gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  }
+#else
+  if (WriteOk) {
+    (VOID)gBS->CreateEventEx (
+                 EVT_NOTIFY_SIGNAL,
+                 TPL_CALLBACK,
+                 OnExitBootServices,
+                 NULL,
+                 &gEfiEventExitBootServicesGuid,
+                 &mEbsEvent
+                 );
+    if (!EFI_ERROR (gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, OnBdsWatchdogTimeout, NULL, &mWdtTimerEvent))) {
+      /* 25 seconds (in 100ns ticks) fallback watchdog if BDS/DarwinBoot stalls before ExitBootServices */
+      (VOID)gBS->SetTimer (mWdtTimerEvent, TimerRelative, 250000000ULL);
+    }
   }
 #endif
 

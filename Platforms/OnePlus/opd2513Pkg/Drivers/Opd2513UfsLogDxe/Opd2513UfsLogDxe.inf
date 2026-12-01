@@ -41,6 +41,11 @@
 
 [Protocols]
   gAdvancedLoggerProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiDevicePathProtocolGuid
+
+[Guids]
+  gEfiEventExitBootServicesGuid
 
 [Depex]
   gAdvancedLoggerProtocolGuid

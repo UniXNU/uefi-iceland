@@ -19,7 +19,8 @@ kernel_compression = "gzip"
 append_dtb         = true
 
 #
-# Android Boot Image Configs (verified header_version=4 from backups/phase0/boot_b.img)
+# Android Boot Image Configs (header_version=4 required by SM8850 Android 16 ABL)
 #
 [boot_image]
 header_version = 4
+pagesize = 4096

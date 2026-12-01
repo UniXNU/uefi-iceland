@@ -31,6 +31,14 @@ _CopyLoop:
   ldr   x5, =FD_BASE
 
 _Entry:
+  /* Record physical address right after FD (_Payload + FD_SIZE) at FD_BASE + FD_SIZE (0xC6C00000) for optional embedded FAT payload */
+  ldr   x11, =FD_BASE
+  ldr   x12, =FD_SIZE
+  add   x11, x11, x12
+  add   x12, x1, x12
+  str   x12, [x11]
+  dc    cvac, x11
+
   /* Publish the copied instructions before executing them. */
   dsb   sy
   mrs   x9, ctr_el0

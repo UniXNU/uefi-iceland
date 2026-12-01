@@ -48,6 +48,9 @@
   # UniXNU AdvancedLogDxe QR export device model identifier
   gUniXNUPkgTokenSpaceGuid.PcdUniXNUDeviceModel|"opd2513"
 
+  # Capture DEBUG_INFO (UniXNU / DarwinBoot logs) alongside WARN/ERROR/LOAD in AdvancedLogger
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x8000004F
+
   # Platform PEI
   gQcomPkgTokenSpaceGuid.PcdPlatformType|"LA"
 
