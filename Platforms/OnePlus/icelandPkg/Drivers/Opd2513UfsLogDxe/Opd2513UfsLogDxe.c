@@ -100,8 +100,8 @@ STATIC CHAR8    mUfsSummary[128];
 STATIC UINT32   mCap = 0, mVer = 0, mHcs = 0;
 STATIC UINT64   mTotalBlocks = 0;
 STATIC UINT32   mBlockSize = 0;
-STATIC EFI_EVENT mWdtTimerEvent = NULL;
-STATIC EFI_EVENT mEbsEvent = NULL;
+STATIC EFI_EVENT mWdtTimerEvent __attribute__((unused)) = NULL;
+STATIC EFI_EVENT mEbsEvent __attribute__((unused)) = NULL;
 
 /* Embedded FAT payload published as read-only BlockIo when appended after SILICIUM_UEFI.fd */
 #define OPD2513_PAYLOAD_COOKIE_ADDR 0xC6C00000ULL
@@ -1025,7 +1025,141 @@ ArmHardwareWatchdogForHandoff (
   }
 }
 
+#define PSCI_CPU_OFF_ID         0x84000002ULL
+#define PSCI_CPU_ON_64_ID       0xC4000003ULL
+#define PSCI_AFFINITY_INFO_64   0xC4000004ULL
+#define PSCI_SYSTEM_RESET_ID    0x84000009ULL
+
+/* Dedicated 8 KiB Core-5 PSCI Guardian Watchdog window inside Low_Kernel_RAM (0x82800000..0x8AA00000) */
+#define GUARDIAN_CODE_PA        0x82920000ULL
+#define GUARDIAN_CTRL_PA        0x82921000ULL
+#define GUARDIAN_MAGIC          0x4752444E32353133ULL /* "GRDN2513" */
+#define GUARDIAN_ALIVE_MARKER   0x414C495645303521ULL /* "ALIVE05!" */
+#define GUARDIAN_TIMEOUT_SEC    25ULL
+
+typedef struct {
+  volatile UINT64  Magic;
+  volatile UINT64  TimeoutTicks;
+  volatile UINT64  Command;
+  volatile UINT64  Heartbeat;
+  volatile UINT64  AliveMarker;
+  volatile UINT64  StartTick;
+  volatile UINT64  LastTick;
+  volatile UINT64  FiredMarker;
+} GUARDIAN_CTRL;
+
+/* Assembled and objdump-verified 50-instruction position-independent ARM64 Core-5 PSCI Guardian */
+STATIC CONST UINT32 mGuardianCode[] = {
+  0xD5034FDFU, 0xAA0003F3U, 0xD286A421U, 0xF2A8A601U,
+  0xF2C92AC1U, 0xF2E82981U, 0xF9001261U, 0xD5033FDFU,
+  0xD53BE022U, 0xF9001662U, 0xF9001A62U, 0xD5033F9FU,
+  0xF9400674U, 0xF9400E75U, 0x8B140056U, 0xF9400A61U,
+  0xB5000241U, 0xD5033FDFU, 0xD53BE022U, 0xF9001A62U,
+  0xD5033F9FU, 0xF9400E63U, 0xEB15007FU, 0x540000A0U,
+  0xAA0303F5U, 0xF9400674U, 0x8B140056U, 0x14000003U,
+  0xEB16005FU, 0x54000142U, 0x52880001U, 0x71000421U,
+  0x54FFFFE1U, 0x17FFFFEEU, 0x52800040U, 0x72B08000U,
+  0xD4000003U, 0xD503205FU, 0x17FFFFFFU, 0xD286A421U,
+  0xF2A88601U, 0xF2CA48A1U, 0xF2E8C921U, 0xF9001E61U,
+  0xD5033F9FU, 0x52800120U, 0x72B08000U, 0xD4000003U,
+  0xD503205FU, 0x17FFFFFFU,
+};
+
 STATIC
+INT64
+PsciSmc4 (
+  IN UINT64  Func,
+  IN UINT64  Arg1,
+  IN UINT64  Arg2,
+  IN UINT64  Arg3
+  )
+{
+  register UINT64 X0 __asm__("x0") = Func;
+  register UINT64 X1 __asm__("x1") = Arg1;
+  register UINT64 X2 __asm__("x2") = Arg2;
+  register UINT64 X3 __asm__("x3") = Arg3;
+
+  __asm__ volatile (
+    "smc #0"
+    : "+r" (X0), "+r" (X1), "+r" (X2), "+r" (X3)
+    :
+    : "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+      "x12", "x13", "x14", "x15", "x16", "x17"
+  );
+  return (INT64)X0;
+}
+
+STATIC
+BOOLEAN
+ArmCore5PsciGuardian (
+  IN UINT64  TimeoutSec
+  )
+{
+  STATIC CONST UINT64  Candidates[] = { 0x500ULL, 0x400ULL, 0x300ULL, 0x200ULL, 0x100ULL };
+  GUARDIAN_CTRL       *Ctrl = (GUARDIAN_CTRL *)(UINTN)GUARDIAN_CTRL_PA;
+  UINT64               Freq = ReadCntFrq ();
+  UINT64               TimeoutTicks = Freq * TimeoutSec;
+
+  /* Stage Guardian code and control block into clean Low_Kernel_RAM pages and push to PoC */
+  ZeroMem ((VOID *)(UINTN)GUARDIAN_CODE_PA, 4096);
+  CopyMem ((VOID *)(UINTN)GUARDIAN_CODE_PA, mGuardianCode, sizeof (mGuardianCode));
+  ZeroMem ((VOID *)(UINTN)GUARDIAN_CTRL_PA, 4096);
+  Ctrl->Magic        = GUARDIAN_MAGIC;
+  Ctrl->TimeoutTicks = TimeoutTicks;
+  Ctrl->Command      = 0ULL;
+  Ctrl->Heartbeat    = 0ULL;
+  Ctrl->AliveMarker  = 0ULL;
+  Ctrl->StartTick    = 0ULL;
+  Ctrl->LastTick     = 0ULL;
+  Ctrl->FiredMarker  = 0ULL;
+
+  WriteBackDataCacheRange ((VOID *)(UINTN)GUARDIAN_CODE_PA, 4096);
+  WriteBackDataCacheRange ((VOID *)(UINTN)GUARDIAN_CTRL_PA, 4096);
+  InvalidateInstructionCacheRange ((VOID *)(UINTN)GUARDIAN_CODE_PA, 4096);
+  __asm__ volatile ("dsb sy\n\tisb" ::: "memory");
+
+  for (UINTN i = 0; i < (sizeof (Candidates) / sizeof (Candidates[0])); i++) {
+    UINT64 Mpidr = Candidates[i];
+    INT64  Aff   = PsciSmc4 (PSCI_AFFINITY_INFO_64, Mpidr, 0ULL, 0ULL);
+    INT64  Ret   = PsciSmc4 (PSCI_CPU_ON_64_ID, Mpidr, GUARDIAN_CODE_PA, GUARDIAN_CTRL_PA);
+    DEBUG ((
+      EFI_D_WARN,
+      "OPD2513GUARDIAN: try mpidr=0x%llx aff=%lld cpu_on=%lld timeout=%llus (freq=%llu)\n",
+      Mpidr, Aff, Ret, TimeoutSec, Freq
+      ));
+    if (Ret != 0) {
+      continue;
+    }
+
+    UINT64 Alive = 0, T0 = 0, T1 = 0;
+    for (UINTN Poll = 0; Poll < 50; Poll++) {
+      SpinDelayMs (5);
+      InvalidateDataCacheRange ((VOID *)(UINTN)GUARDIAN_CTRL_PA, 128);
+      __asm__ volatile ("dsb sy" ::: "memory");
+      Alive = Ctrl->AliveMarker;
+      T0    = Ctrl->StartTick;
+      T1    = Ctrl->LastTick;
+      if ((Alive == GUARDIAN_ALIVE_MARKER) && (T1 > T0)) {
+        DEBUG ((
+          EFI_D_WARN,
+          "OPD2513GUARDIAN: ARMED & VERIFIED! mpidr=0x%llx alive=0x%016llx t0=%llu t1=%llu dt=%llu\n",
+          Mpidr, Alive, T0, T1, (T1 - T0)
+          ));
+        return TRUE;
+      }
+    }
+    DEBUG ((
+      EFI_D_ERROR,
+      "OPD2513GUARDIAN: mpidr=0x%llx did not verify (alive=0x%016llx t0=%llu t1=%llu)\n",
+      Mpidr, Alive, T0, T1
+      ));
+  }
+
+  return FALSE;
+}
+
+STATIC
+__attribute__((unused))
 VOID
 EFIAPI
 OnExitBootServices (
@@ -1033,30 +1167,28 @@ OnExitBootServices (
   IN VOID       *Context
   )
 {
+  BOOLEAN  GuardianOk;
+
   if (mWdtTimerEvent != NULL) {
     gBS->SetTimer (mWdtTimerEvent, TimerCancel, 0);
   }
-#if OPD2513_LOCAL_WDT_TEST == 1
-  DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: ExitBootServices [WDT-DLOAD0-TEST] -> clearing dload, arming 5s HW WDT & flushing log!\n"));
-  ArmHardwareWatchdogForHandoff (5000ULL);
-  (VOID)FlushLogNow ("uefi-wdt-dload0", TRUE);
-  SpinDelayMs (8000);
-  DEBUG ((EFI_D_WARN, "OPD2513WDT: 8s elapsed without 5s Gunyah HW WDT bite -> issuing PSCI SYSTEM_RESET!\n"));
-  (VOID)FlushLogNow ("uefi-wdt-missed", TRUE);
-  (VOID)GunyahWdtSmc (PSCI_SYSTEM_RESET, 0, 0);
-  for (;;) { __asm__ volatile ("wfe"); }
-#else
-#if OPD2513_ENABLE_GUNYAH_WDT == 1
-  DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: ExitBootServices -> clearing dload, arming 20s HW WDT & flushing log before XNU!\n"));
-  ArmHardwareWatchdogForHandoff (GH_WDT_BITE_MS);
-#else
-  DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: ExitBootServices -> flushing full DARWINBOOT log before XNU entry (PSCI return mode)!\n"));
-#endif
-  (VOID)FlushLogNow ("uefi-ebs-v6", TRUE);
-#endif
+  DEBUG ((
+    EFI_D_WARN,
+    "OPD2513UFSLOG: ExitBootServices -> arming %llus Core-5 PSCI Guardian watchdog (ZERO 900E)!\n",
+    GUARDIAN_TIMEOUT_SEC
+    ));
+  GuardianOk = ArmCore5PsciGuardian (GUARDIAN_TIMEOUT_SEC);
+  if (!GuardianOk) {
+    DEBUG ((EFI_D_ERROR, "OPD2513GUARDIAN: SAFETY GATE! Guardian failed to arm -> refusing XNU entry and resetting to Android!\n"));
+    (VOID)FlushLogNow ("uefi-guard-fail", TRUE);
+    (VOID)PsciSmc4 (PSCI_SYSTEM_RESET_ID, 0ULL, 0ULL, 0ULL);
+    for (;;) { __asm__ volatile ("wfe"); }
+  }
+  (VOID)FlushLogNow ("uefi-ebs-v7", TRUE);
 }
 
 STATIC
+__attribute__((unused))
 VOID
 EFIAPI
 OnBdsWatchdogTimeout (
@@ -1274,7 +1406,28 @@ Opd2513UfsLogEntry (
     }
   }
 
-#if defined(OPD2513_UFS_AUTOREBOOT) && (OPD2513_UFS_AUTOREBOOT == 1)
+#if defined(OPD2513_GUARDIAN_SELFTEST) && (OPD2513_GUARDIAN_SELFTEST == 1)
+  {
+    BOOLEAN  GuardianOk;
+    DEBUG ((EFI_D_WARN, "OPD2513GUARDIAN: [SELFTEST] Arming 4s Core-5 PSCI Guardian, then freezing Core 0 (DAIF=0xf) for 12s!\n"));
+    GuardianOk = ArmCore5PsciGuardian (4ULL);
+    if (WriteOk) {
+      (VOID)FlushLogNow (GuardianOk ? "uefi-guard-ok" : "uefi-guard-fail", TRUE);
+    }
+    if (GuardianOk) {
+      /* Simulate total Core-0 freeze with all interrupts masked; Core 5 MUST reset at ~4s (well before 12s fallback) */
+      __asm__ volatile ("msr daifset, #0xf" ::: "memory");
+      SpinDelayMs (12000ULL);
+      /* Should NEVER reach here if Core 5 fired at 4s */
+      DEBUG ((EFI_D_ERROR, "OPD2513GUARDIAN: [SELFTEST] 12s elapsed without Core-5 reset -> Core-0 fallback PSCI reset!\n"));
+      if (WriteOk) {
+        (VOID)FlushLogNow ("uefi-guard-miss", TRUE);
+      }
+    }
+    (VOID)PsciSmc4 (PSCI_SYSTEM_RESET_ID, 0ULL, 0ULL, 0ULL);
+    for (;;) { __asm__ volatile ("wfe"); }
+  }
+#elif defined(OPD2513_UFS_AUTOREBOOT) && (OPD2513_UFS_AUTOREBOOT == 1)
   if (WriteOk) {
     DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: Auto-rebooting back to Android (_b) in 2s...\n"));
     gBS->Stall (2000000);

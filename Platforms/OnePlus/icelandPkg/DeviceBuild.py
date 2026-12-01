@@ -24,7 +24,7 @@ from edk2toollib.utility_functions import RunCmd
 #                                Common Configuration                                     #
 # ####################################################################################### #
 class CommonPlatform ():
-    PackagesSupported = ("opd2513Pkg")
+    PackagesSupported = ("icelandPkg")
     ArchSupported = ("AARCH64")
     TargetsSupported = ("DEBUG", "RELEASE")
     Scopes = ('opd2513', 'gcc_aarch64_linux', 'edk2-build')
@@ -98,7 +98,7 @@ class SettingsManager (UpdateSettingsManager, SetupSettingsManager, PrEvalSettin
         return build_these_packages
 
     def GetPlatformDscAndConfig (self) -> tuple:
-        return ("opd2513Pkg/opd2513.dsc", {})
+        return ("icelandPkg/iceland.dsc", {})
 
     def GetName (self):
         return "opd2513"
@@ -135,7 +135,7 @@ class PlatformBuilder (UefiBuilder, BuildSettingsManager):
         return CommonPlatform.Scopes
 
     def GetName (self):
-        return "opd2513Pkg"
+        return "icelandPkg"
 
     def GetLoggingLevel (self, loggerType):
         return logging.INFO
@@ -145,7 +145,7 @@ class PlatformBuilder (UefiBuilder, BuildSettingsManager):
         logging.debug ("PlatformBuilder SetPlatformEnv")
 
         self.env.SetValue ("PRODUCT_NAME", "opd2513", "Platform Hardcoded")
-        self.env.SetValue ("ACTIVE_PLATFORM", "opd2513Pkg/opd2513.dsc", "Platform Hardcoded")
+        self.env.SetValue ("ACTIVE_PLATFORM", "icelandPkg/iceland.dsc", "Platform Hardcoded")
         self.env.SetValue ("TARGET_ARCH", "AARCH64", "Platform Hardcoded")
         self.env.SetValue ("TOOL_CHAIN_TAG", "CLANGPDB", "set default to clangpdb")
         self.env.SetValue ("EMPTY_DRIVE", "FALSE", "Default to false")
