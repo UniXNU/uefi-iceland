@@ -851,24 +851,70 @@ FlushLogNow (
 #define GH_WDT_SET_TIME    0x86000008ULL
 #define GH_WDT_ENABLE      3ULL
 #define GH_WDT_DISABLE     2ULL
-#define GH_WDT_BARK_MS     18000ULL
 #define GH_WDT_BITE_MS     20000ULL
+#define PSCI_SYSTEM_RESET  0x84000009ULL
+
+/* Qualcomm SMCCC v1.1 SIP atomic calls for clearing TCSR_BOOT_MISC_DETECT (live.dts: 0x01fc0000 + 0x19000) */
+#define QCOM_SCM_IO_READ          0xC2000501ULL
+#define QCOM_SCM_IO_WRITE         0xC2000502ULL
+#define QCOM_SCM_BOOT_SET_DLOAD   0xC2000110ULL
+#define QCOM_TCSR_DLOAD_ADDR      0x01FD9000ULL
+#define QCOM_DLOAD_MASK           0x30ULL
+
+/* Local single-file toggle: 0 = hand off cleanly to XNU without Gunyah WDT (OPLUS XBL routes WDT bite to 900E) */
+#define OPD2513_LOCAL_WDT_TEST    0
+#define OPD2513_ENABLE_GUNYAH_WDT 0
 
 /* Fallback SM8850P APSS qcom,msm-watchdog MMIO (live.dts: qcom,wdt@17600000, 32768 Hz sleep clk) */
 #define QCOM_WDT_BASE      0x17600000ULL
-#define QCOM_WDT_RST       0x04U
-#define QCOM_WDT_EN        0x08U
-#define QCOM_WDT_BARK_TIME 0x10U
-#define QCOM_WDT_BITE_TIME 0x14U
 
 STATIC INT64 mHwWdtStatus = -1;
 
 STATIC
+UINT64
+ReadCntPct (
+  VOID
+  )
+{
+  UINT64  Val;
+  __asm__ volatile ("isb\n\tmrs %0, cntpct_el0" : "=r" (Val));
+  return Val;
+}
+
+STATIC
+UINT64
+ReadCntFrq (
+  VOID
+  )
+{
+  UINT64  Val;
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (Val));
+  return (Val != 0) ? Val : 19200000ULL;
+}
+
+STATIC
+__attribute__((unused))
+VOID
+SpinDelayMs (
+  IN UINT64  Ms
+  )
+{
+  UINT64  Start = ReadCntPct ();
+  UINT64  Ticks = (ReadCntFrq () / 1000ULL) * Ms;
+  while ((ReadCntPct () - Start) < Ticks) {
+    __asm__ volatile ("yield");
+  }
+}
+
+STATIC
 INT64
-GunyahWdtSmc (
-  IN UINT64  Func,
-  IN UINT64  Arg1,
-  IN UINT64  Arg2
+GunyahWdtSmcEx (
+  IN  UINT64   Func,
+  IN  UINT64   Arg1,
+  IN  UINT64   Arg2,
+  OUT UINT64  *OutX1 OPTIONAL,
+  OUT UINT64  *OutX2 OPTIONAL,
+  OUT UINT64  *OutX3 OPTIONAL
   )
 {
   register UINT64 X0 __asm__("x0") = Func;
@@ -883,29 +929,99 @@ GunyahWdtSmc (
     : "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
       "x12", "x13", "x14", "x15", "x16", "x17"
   );
+  if (OutX1 != NULL) { *OutX1 = X1; }
+  if (OutX2 != NULL) { *OutX2 = X2; }
+  if (OutX3 != NULL) { *OutX3 = X3; }
+  return (INT64)X0;
+}
+
+STATIC
+INT64
+GunyahWdtSmc (
+  IN UINT64  Func,
+  IN UINT64  Arg1,
+  IN UINT64  Arg2
+  )
+{
+  return GunyahWdtSmcEx (Func, Arg1, Arg2, NULL, NULL, NULL);
+}
+
+STATIC
+INT64
+QcomScmSmc4 (
+  IN  UINT64   Func,
+  IN  UINT64   Arg1,
+  IN  UINT64   Arg2,
+  IN  UINT64   Arg3,
+  OUT UINT64  *OutX1 OPTIONAL
+  )
+{
+  register UINT64 X0 __asm__("x0") = Func;
+  register UINT64 X1 __asm__("x1") = Arg1;
+  register UINT64 X2 __asm__("x2") = Arg2;
+  register UINT64 X3 __asm__("x3") = Arg3;
+  register UINT64 X6 __asm__("x6") = 0;
+
+  __asm__ volatile (
+    "smc #0"
+    : "+r" (X0), "+r" (X1), "+r" (X2), "+r" (X3), "+r" (X6)
+    :
+    : "memory", "x4", "x5", "x7", "x8", "x9", "x10", "x11",
+      "x12", "x13", "x14", "x15", "x16", "x17"
+  );
+  if (OutX1 != NULL) { *OutX1 = X1; }
   return (INT64)X0;
 }
 
 STATIC
 VOID
-ArmHardwareWatchdogForHandoff (
+ClearQcomDloadCookie (
   VOID
   )
 {
+  UINT64  Before = 0, After = 0;
+  INT64   Rd0, Wr, Rd1, BootDload;
+
+  Rd0       = QcomScmSmc4 (QCOM_SCM_IO_READ, 1ULL, QCOM_TCSR_DLOAD_ADDR, 0ULL, &Before);
+  Wr        = QcomScmSmc4 (QCOM_SCM_IO_WRITE, 2ULL, QCOM_TCSR_DLOAD_ADDR, Before & ~QCOM_DLOAD_MASK, NULL);
+  Rd1       = QcomScmSmc4 (QCOM_SCM_IO_READ, 1ULL, QCOM_TCSR_DLOAD_ADDR, 0ULL, &After);
+  BootDload = QcomScmSmc4 (QCOM_SCM_BOOT_SET_DLOAD, 2ULL, 0ULL, 0ULL, NULL);
+  DEBUG ((
+    EFI_D_WARN,
+    "OPD2513WDT: ClearDload 0x%llx: rd0=%lld before=0x%llx wr=%lld rd1=%lld after=0x%llx boot_dload=%lld\n",
+    QCOM_TCSR_DLOAD_ADDR, Rd0, Before, Wr, Rd1, After, BootDload
+    ));
+}
+
+STATIC
+__attribute__((unused))
+VOID
+ArmHardwareWatchdogForHandoff (
+  IN UINT64  TimeoutMs
+  )
+{
+  UINT64  St0X1 = 0, St0X2 = 0, St0X3 = 0;
+  UINT64  St1X1 = 0, St1X2 = 0, St1X3 = 0;
+  INT64   StDis = -1, StTime = -1, StEn = -1, StPing = -1;
+  INT64   St0 = -1, St1 = -1;
+
+  ClearQcomDloadCookie ();
+
   if (mHwWdtStatus == 0) {
-    INT64 StTime = GunyahWdtSmc (GH_WDT_SET_TIME, GH_WDT_BARK_MS, GH_WDT_BITE_MS);
-    INT64 StEn   = GunyahWdtSmc (GH_WDT_CONTROL, GH_WDT_ENABLE, 0);
-    INT64 StPing = GunyahWdtSmc (GH_WDT_PING, 0, 0);
-    DEBUG ((EFI_D_WARN, "OPD2513WDT: Armed Gunyah HW WDT (20s bite): set=%lld en=%lld ping=%lld\n", StTime, StEn, StPing));
+    StDis  = GunyahWdtSmc (GH_WDT_CONTROL, GH_WDT_DISABLE, 0);
+    StTime = GunyahWdtSmc (GH_WDT_SET_TIME, TimeoutMs, TimeoutMs);
+    StEn   = GunyahWdtSmc (GH_WDT_CONTROL, GH_WDT_ENABLE, 0);
+    StPing = GunyahWdtSmc (GH_WDT_PING, 0, 0);
+    St0    = GunyahWdtSmcEx (GH_WDT_STATUS, 0, 0, &St0X1, &St0X2, &St0X3);
+    SpinDelayMs (500);
+    St1    = GunyahWdtSmcEx (GH_WDT_STATUS, 0, 0, &St1X1, &St1X2, &St1X3);
+    DEBUG ((
+      EFI_D_WARN,
+      "OPD2513WDT: Gunyah(%llums) dis=%lld set=%lld en=%lld ping=%lld | st0=(%lld,x1=%llx,x2=%llu,x3=%llx) st1=(%lld,x1=%llx,x2=%llu,x3=%llx)\n",
+      TimeoutMs, StDis, StTime, StEn, StPing, St0, St0X1, St0X2, St0X3, St1, St1X1, St1X2, St1X3
+      ));
   } else {
-    /* Fallback to qcom,wdt@17600000 direct MMIO (32768 Hz: 18s bark / 20s bite) */
-    MmioWrite32 (QCOM_WDT_BASE + QCOM_WDT_EN, 0);
-    MmioWrite32 (QCOM_WDT_BASE + QCOM_WDT_BARK_TIME, 18U * 32768U);
-    MmioWrite32 (QCOM_WDT_BASE + QCOM_WDT_BITE_TIME, 20U * 32768U);
-    MmioWrite32 (QCOM_WDT_BASE + QCOM_WDT_EN, 1U);
-    MmioWrite32 (QCOM_WDT_BASE + QCOM_WDT_RST, 1U);
-    ArmDataSynchronizationBarrier ();
-    DEBUG ((EFI_D_WARN, "OPD2513WDT: Armed qcom,wdt@17600000 MMIO HW WDT (20s bite)\n"));
+    DEBUG ((EFI_D_WARN, "OPD2513WDT: Gunyah SMC WDT unavailable (init status=%lld)\n", mHwWdtStatus));
   }
 }
 
@@ -920,9 +1036,24 @@ OnExitBootServices (
   if (mWdtTimerEvent != NULL) {
     gBS->SetTimer (mWdtTimerEvent, TimerCancel, 0);
   }
-  DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: ExitBootServices -> arming 20s HW WDT & flushing post-BDS log before XNU entry!\n"));
-  ArmHardwareWatchdogForHandoff ();
-  (VOID)FlushLogNow ("uefi-ebs-v4", TRUE);
+#if OPD2513_LOCAL_WDT_TEST == 1
+  DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: ExitBootServices [WDT-DLOAD0-TEST] -> clearing dload, arming 5s HW WDT & flushing log!\n"));
+  ArmHardwareWatchdogForHandoff (5000ULL);
+  (VOID)FlushLogNow ("uefi-wdt-dload0", TRUE);
+  SpinDelayMs (8000);
+  DEBUG ((EFI_D_WARN, "OPD2513WDT: 8s elapsed without 5s Gunyah HW WDT bite -> issuing PSCI SYSTEM_RESET!\n"));
+  (VOID)FlushLogNow ("uefi-wdt-missed", TRUE);
+  (VOID)GunyahWdtSmc (PSCI_SYSTEM_RESET, 0, 0);
+  for (;;) { __asm__ volatile ("wfe"); }
+#else
+#if OPD2513_ENABLE_GUNYAH_WDT == 1
+  DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: ExitBootServices -> clearing dload, arming 20s HW WDT & flushing log before XNU!\n"));
+  ArmHardwareWatchdogForHandoff (GH_WDT_BITE_MS);
+#else
+  DEBUG ((EFI_D_WARN, "OPD2513UFSLOG: ExitBootServices -> flushing full DARWINBOOT log before XNU entry (PSCI return mode)!\n"));
+#endif
+  (VOID)FlushLogNow ("uefi-ebs-v6", TRUE);
+#endif
 }
 
 STATIC

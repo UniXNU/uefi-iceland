@@ -22,6 +22,8 @@
 
   # SM8850P (canoe / kaanapali)
   SOC_TYPE                       = 0
+  OPD2513_UFS_AUTOREBOOT         = 0
+  OPD2513_WDT_SELFTEST           = 0
 
 !include KaanapaliPkg/KaanapaliPkg.dsc.inc
 
@@ -74,7 +76,7 @@
   DebugLib|AdvLoggerPkg/Library/BaseDebugLibAdvancedLogger/BaseDebugLibAdvancedLogger.inf
   AdvancedLoggerLib|AdvLoggerPkg/Library/AdvancedLoggerLib/DxeCore/AdvancedLoggerLib.inf
 
-[LibraryClasses.common.DXE_DRIVER, LibraryClasses.common.UEFI_APPLICATION]
+[LibraryClasses.common.DXE_DRIVER, LibraryClasses.common.UEFI_DRIVER, LibraryClasses.common.UEFI_APPLICATION]
   DebugLib|AdvLoggerPkg/Library/BaseDebugLibAdvancedLogger/BaseDebugLibAdvancedLogger.inf
   AdvancedLoggerLib|AdvLoggerPkg/Library/AdvancedLoggerLib/Dxe/AdvancedLoggerLib.inf
 
@@ -90,6 +92,4 @@
   FatPkg/EnhancedFatDxe/Fat.inf
 
 [BuildOptions]
-!ifdef OPD2513_UFS_AUTOREBOOT
-  *_*_AARCH64_CC_FLAGS = -DOPD2513_UFS_AUTOREBOOT=$(OPD2513_UFS_AUTOREBOOT)
-!endif
+  *_*_AARCH64_CC_FLAGS = -DOPD2513_UFS_AUTOREBOOT=$(OPD2513_UFS_AUTOREBOOT) -DOPD2513_WDT_SELFTEST=$(OPD2513_WDT_SELFTEST)
