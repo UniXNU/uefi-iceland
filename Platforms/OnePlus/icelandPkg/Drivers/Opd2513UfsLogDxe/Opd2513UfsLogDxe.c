@@ -96,6 +96,7 @@ STATIC UINT64   mSavedUtrlba = 0;
 STATIC UINT32   mSavedUtrlrsr = 0;
 STATIC BOOLEAN  mUseOwnList = FALSE;
 STATIC BOOLEAN  mGptRawdumpVerified = FALSE;
+STATIC BOOLEAN  mEbsLogReady = FALSE;
 STATIC CHAR8    mUfsSummary[128];
 STATIC UINT32   mCap = 0, mVer = 0, mHcs = 0;
 STATIC UINT64   mTotalBlocks = 0;
@@ -1180,11 +1181,15 @@ OnExitBootServices (
   GuardianOk = ArmCore5PsciGuardian (GUARDIAN_TIMEOUT_SEC);
   if (!GuardianOk) {
     DEBUG ((EFI_D_ERROR, "OPD2513GUARDIAN: SAFETY GATE! Guardian failed to arm -> refusing XNU entry and resetting to Android!\n"));
-    (VOID)FlushLogNow ("uefi-guard-fail", TRUE);
+    if (mEbsLogReady) {
+      (VOID)FlushLogNow ("uefi-guard-fail", TRUE);
+    }
     (VOID)PsciSmc4 (PSCI_SYSTEM_RESET_ID, 0ULL, 0ULL, 0ULL);
     for (;;) { __asm__ volatile ("wfe"); }
   }
-  (VOID)FlushLogNow ("uefi-ebs-v7", TRUE);
+  if (mEbsLogReady) {
+    (VOID)FlushLogNow ("uefi-ebs-v7", TRUE);
+  }
 }
 
 STATIC
@@ -1225,6 +1230,23 @@ Opd2513UfsLogEntry (
 
   /* Publish optional embedded FAT payload appended after SILICIUM_UEFI.fd (Android 16 v4 ABL) */
   PublishEmbeddedPayload ();
+
+#if (OPD2513_GUARDIAN_SELFTEST != 1) && (OPD2513_UFS_AUTOREBOOT != 1)
+  /* Guardian protects the handoff even if the optional UFS probe returns
+     early. Only a successful initial log permits further writes at exit. */
+  Status = gBS->CreateEventEx (
+                  EVT_NOTIFY_SIGNAL,
+                  TPL_CALLBACK,
+                  OnExitBootServices,
+                  NULL,
+                  &gEfiEventExitBootServicesGuid,
+                  &mEbsEvent
+                  );
+  if (EFI_ERROR (Status)) {
+    mEbsEvent = NULL;
+    DEBUG ((EFI_D_ERROR, "OPD2513GUARDIAN: ExitBootServices registration failed: %r\n", Status));
+  }
+#endif
 
   Cap     = UfsRd (REG_CAP);
   Ver     = UfsRd (REG_VER);
@@ -1434,15 +1456,8 @@ Opd2513UfsLogEntry (
     gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
   }
 #else
-  if (WriteOk) {
-    (VOID)gBS->CreateEventEx (
-                 EVT_NOTIFY_SIGNAL,
-                 TPL_CALLBACK,
-                 OnExitBootServices,
-                 NULL,
-                 &gEfiEventExitBootServicesGuid,
-                 &mEbsEvent
-                 );
+  mEbsLogReady = WriteOk;
+  if (WriteOk && (mEbsEvent != NULL)) {
     if (!EFI_ERROR (gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, OnBdsWatchdogTimeout, NULL, &mWdtTimerEvent))) {
       /* 25 seconds (in 100ns ticks) fallback watchdog if BDS/DarwinBoot stalls before ExitBootServices */
       (VOID)gBS->SetTimer (mWdtTimerEvent, TimerRelative, 250000000ULL);
